@@ -10,6 +10,7 @@ from dlt.common.libs import pydantic as dlt_pydantic
 from dlt.common.pipeline import LoadInfo
 from dlt.extract.resource import DltResource
 from dlt.extract.source import DltSource
+from pydantic import ValidationError
 
 from openhound.cli.collect import collect
 from openhound.cli.convert import convert
@@ -22,6 +23,7 @@ from openhound.core.models.extension import Extension
 from openhound.core.preproc import PreProcContext, PreProcessor
 from openhound.core.progress import Progress
 from openhound.core.resources import safe_defer_wrapper, safe_resource_wrapper
+from openhound.core.storage import FileFormat, TableFormat
 
 logger = logging.getLogger(__name__)
 
@@ -122,19 +124,36 @@ class OpenHound:
                         help="DLT contract applied when fields do not match the data types defined in the Pydantic model",
                     ),
                 ] = Contract.discard_row,
+                file_format: Annotated[
+                    FileFormat,
+                    typer.Option(help="Raw collection file format"),
+                ] = FileFormat.JSONL,
+                table_format: Annotated[
+                    TableFormat | None,
+                    typer.Option(
+                        help="Optional table format (requires --file-format parquet)"
+                    ),
+                ] = None,
             ) -> LoadInfo | None:
                 schema_contract = {
                     "tables": tables_contract,
                     "columns": columns_contract,
                     "data_type": data_type_contract,
                 }
-                collector = Collector(
-                    name=self.name,
-                    output_path=output_path,
-                    resources=resources,
-                    progress=progress,
-                    schema_contract=schema_contract,
-                )
+                try:
+                    collector = Collector(
+                        name=self.name,
+                        output_path=output_path,
+                        resources=resources,
+                        progress=progress,
+                        schema_contract=schema_contract,
+                        file_format=file_format,
+                        table_format=table_format,
+                    )
+                except ValidationError as error:
+                    raise typer.BadParameter(
+                        str(error), param_hint="--file-format / --table-format"
+                    ) from error
 
                 ctx = CollectContext(pipeline=collector)
                 source_method: DltSource = func(ctx)

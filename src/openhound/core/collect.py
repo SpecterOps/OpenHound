@@ -11,6 +11,7 @@ from dlt.pipeline.pipeline import Pipeline
 from openhound.core.logging import logger_override
 from openhound.core.pipeline import BasePipeline
 from openhound.core.progress import Progress
+from openhound.core.storage import FileFormat, StorageSettings, TableFormat
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,12 @@ class Collector(BasePipeline):
         resources: list[str] | None = None,
         progress: Progress = Progress.tqdm,
         schema_contract: dict | None = None,
+        file_format: FileFormat | str = FileFormat.JSONL,
+        table_format: TableFormat | str | None = None,
     ):
+        self.storage = StorageSettings.model_validate(
+            {"file_format": file_format, "table_format": table_format}
+        )
         self.name = name
         self.output_path = output_path
         self.resources = resources if resources else []
@@ -68,7 +74,10 @@ class Collector(BasePipeline):
         return self._run(
             all_resources,
             write_disposition="replace",
-            loader_file_format="jsonl",
+            loader_file_format=self.storage.file_format.value,
+            table_format=(
+                self.storage.table_format.value if self.storage.table_format else None
+            ),
             schema_contract=self.schema_contract,
         )
 
