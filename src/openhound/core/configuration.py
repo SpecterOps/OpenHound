@@ -1,3 +1,4 @@
+from enum import Enum
 from typing import Any, ClassVar, Self
 
 from dlt.common.configuration import configspec
@@ -5,7 +6,22 @@ from dlt.common.configuration.resolve import resolve_configuration
 from dlt.common.configuration.specs import BaseConfiguration
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from openhound.core.storage import FileFormat, TableFormat
+
+class WriteDisposition(str, Enum):
+    REPLACE = "replace"
+    APPEND = "append"
+    MERGE = "merge"
+    UPSERT = "upsert"
+
+
+class FileFormat(str, Enum):
+    JSONL = "jsonl"
+    PARQUET = "parquet"
+
+
+class TableFormat(str, Enum):
+    DELTA = "delta"
+    ICEBERG = "iceberg"
 
 
 @configspec
@@ -39,6 +55,18 @@ class FileSettings(BaseModel):
         # Pydantic ignores settings not declared on cls (e.g. reader chunksize
         # when constructing FileSettings), while subclasses validate their fields.
         return cls.model_validate(dict(settings))
+
+
+class WriterSettings(FileSettings):
+    file_format: FileFormat = FileFormat.JSONL
+
+    @model_validator(mode="after")
+    def validate_table_format(self) -> Self:
+        if self.table_format is not None and self.file_format != FileFormat.PARQUET:
+            raise ValueError(
+                f"Table format '{self.table_format.value}' requires file format 'parquet'"
+            )
+        return self
 
 
 class ReaderSettings(FileSettings):
