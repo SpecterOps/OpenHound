@@ -3169,6 +3169,88 @@ def test_managed_scheduler_reconciles_reserved_job_while_draining(
     assert service.status.snapshot()["state"] == "draining"
 
 
+@pytest.mark.parametrize(
+    "pending,request_duration",
+    [("claim", 0), ("start", 0), ("failure", 0), ("failure", 61)],
+)
+def test_managed_scheduler_stops_reconciliation_at_drain_deadline(
+    stateful_managed_service,
+    mock_bloodhound_api,
+    monkeypatch,
+    caplog,
+    pending,
+    request_duration,
+):
+    service = stateful_managed_service
+    state = mock_bloodhound_api.app.state
+    state.collector_job_lost_claim_responses = 0
+    job_id = state.collector_job_claim_response["id"]
+    service.status = scheduler_service.SchedulerStatus()
+    service.managed_job_runner = service._run_prepared_managed_job
+    service.interval = 25
+
+    method = {
+        "claim": "claim_managed_job",
+        "start": "start_collector_job",
+        "failure": "end_managed_job",
+    }[pending]
+    if pending == "failure":
+        state.collector_job_claim_response["secret_key_id"] = None
+    original = getattr(service.client, method)
+    now = 0
+    attempts = []
+    waits = []
+    shutdowns = []
+
+    def lose_response(request_job_id, *args, **kwargs):
+        nonlocal now
+        assert request_job_id == job_id
+        if pending != "failure":
+            original(request_job_id, *args, **kwargs)
+        if service.status.draining:
+            attempts.append(now)
+            now += request_duration
+        raise requests.Timeout("Temporary response loss")
+
+    def wait(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+        # Bound the test even against the original retry loop.
+        assert now <= 60
+
+    monkeypatch.setattr(service.client, method, lose_response)
+    with pytest.raises(ManagedJobProcessingError):
+        service._poll()
+    assert service.status.snapshot()["occupied_slots"] == 1
+    service.status.draining = True
+    monkeypatch.setattr(
+        scheduler_service, "time", SimpleNamespace(monotonic=lambda: now, sleep=wait)
+    )
+    monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(service, "_shutdown", lambda: shutdowns.append(now))
+
+    service.start()
+
+    assert attempts == ([0] if request_duration else [0, 25, 50])
+    assert waits == ([] if request_duration else [25, 25, 10])
+    assert shutdowns == [max(request_duration, 60)]
+    assert len(state.collector_job_queue_requests) == 1
+    assert state.collector_job_end_requests == []
+    assert state.collector_job_active_id == job_id
+    assert service.executor.submitted == []
+    assert service._pending_managed_claim is None
+    assert service._pending_managed_start is None
+    assert service._pending_managed_failure is None
+    assert service.status.snapshot()["jobs"] == {}
+    warnings = [
+        record for record in caplog.records if "shutdown deadline" in record.message
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].job_id == job_id
+    assert "BHE state is unconfirmed" in warnings[0].message
+
+
 def test_managed_scheduler_does_not_claim_discovered_job_after_shutdown(
     managed_service, mock_bloodhound_api, monkeypatch
 ):

@@ -63,6 +63,7 @@ from openhound.scheduler.status import (
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL = 30  # seconds; fixed poll/check-in cadence, must remain below BHE's 600s client-checkin timeout
+_MANAGED_JOB_DRAIN_TIMEOUT_SECONDS = 60
 HEARTBEAT_INTERVAL = (
     300  # seconds; BHE expires managed jobs after 15 minutes without a heartbeat
 )
@@ -631,6 +632,25 @@ class Service:
         self._pending_managed_claim = None
         self._pending_managed_start = None
 
+    def _discard_unresolved_managed_job(self) -> None:
+        """Drop local reconciliation state when the shutdown deadline expires."""
+        job_id = self._pending_managed_failure or self._pending_managed_claim
+        if job_id is None and self._pending_managed_start is not None:
+            job_id = str(self._pending_managed_start.job.id)
+
+        # A request may have committed before its response was lost. BHE owns
+        # the job's outcome and lease-expiry recovery for any remaining claim.
+        logger.warning(
+            "Managed job %s was unresolved at the shutdown deadline; "
+            "BHE state is unconfirmed.",
+            job_id,
+            extra={"job_id": job_id},
+        )
+        self._clear_pending_managed_start()
+        self._pending_managed_failure = None
+        if self.status is not None and job_id is not None:
+            self.status.release(job_id)
+
     def _require_managed_runtime(self) -> Callable[[PreparedManagedJob], None]:
         if self.managed_job_runner is None:
             raise ManagedRuntimeUnavailableError(
@@ -1102,9 +1122,17 @@ class Service:
 
         if self.status is not None:
             self.status.start()
+        drain_deadline: float | None = None
         try:
             # Reconcile reservations before shutdown takes over any running worker.
             while not self._stopping or self._has_pending_managed_job:
+                if self._stopping:
+                    now = time.monotonic()
+                    if drain_deadline is None:
+                        drain_deadline = now + _MANAGED_JOB_DRAIN_TIMEOUT_SECONDS
+                    elif now >= drain_deadline:
+                        self._discard_unresolved_managed_job()
+                        break
                 if self.managed:
                     try:
                         self._poll()
@@ -1119,9 +1147,16 @@ class Service:
                         )
                 else:
                     self._poll()
-                if self._stopping and not self._has_pending_managed_job:
-                    break
-                if self.status is None or self._stopping:
+                if self._stopping:
+                    if not self._has_pending_managed_job:
+                        break
+                    now = time.monotonic()
+                    if drain_deadline is None:
+                        drain_deadline = now + _MANAGED_JOB_DRAIN_TIMEOUT_SECONDS
+                    remaining = drain_deadline - now
+                    if remaining > 0:
+                        time.sleep(min(self.interval, remaining))
+                elif self.status is None:
                     time.sleep(self.interval)
                 else:
                     self.status.wait_for_shutdown(self.interval)
