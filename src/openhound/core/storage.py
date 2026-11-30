@@ -4,6 +4,13 @@ from typing import Self
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
+class WriteDisposition(str, Enum):
+    REPLACE = "replace"
+    APPEND = "append"
+    MERGE = "merge"
+    UPSERT = "upsert"
+
+
 class FileFormat(str, Enum):
     JSONL = "jsonl"
     PARQUET = "parquet"
