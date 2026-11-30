@@ -43,6 +43,15 @@ Follow the docs for setup, CLI usage, and collector development:
 - Overview: [OpenHound Documentation](https://bloodhound.specterops.io/openhound/overview)
 - [Saved runs and conversion recovery](docs/cli-tools.md)
 
+### Collection modes
+
+- **Standard Collection** is the default for self-hosted OpenHound deployments.
+  See the [BloodHound Enterprise setup example](example-configurations/bloodhound-enterprise/).
+- **Cloud Collection** (currently called managed mode in the code) is a private
+  beta for enrolled BloodHound Enterprise customers. SpecterOps hosts and
+  operates these beta deployments. Leave `OPENHOUND__MANAGED` unset or `false`
+  on self-hosted deployments.
+
 ## How it works
 
 - **Collect**: OpenHound uses DLT to collect resources from various services. Resources are parsed using a Pydantic

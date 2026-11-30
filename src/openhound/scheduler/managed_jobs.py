@@ -1,4 +1,4 @@
-"""Claim, run, and report jobs from the managed BHE queue."""
+"""BHE queue handling for Cloud Collection, the SpecterOps-hosted Enterprise beta."""
 
 import logging
 import time
@@ -38,20 +38,6 @@ class ManagedRuntimeUnavailableError(RuntimeError):
     """Managed scheduling requires a configured collection runtime."""
 
 
-class CredentialValidationError(ValueError):
-    """A managed job's credential inputs could not be prepared."""
-
-    def __init__(
-        self,
-        message: str,
-        summary: str = "Credential document is invalid",
-        **context: Any,
-    ):
-        super().__init__(message)
-        self.summary = summary
-        self.context = context
-
-
 class ManagedJobProcessingError(RuntimeError):
     """A sanitized managed polling failure that can be retried next poll."""
 
@@ -69,6 +55,8 @@ class PreparedManagedJob:
 
 
 class ManagedJobs:
+    """Own claim recovery, worker handoff, and delivery to BHE."""
+
     def __init__(
         self,
         client: BloodHoundEnterprise,
@@ -199,15 +187,13 @@ class ManagedJobs:
         )
         try:
             return prepare_job_credentials(job, self.secrets_manager.get_secret)
-        except CredentialPreparationError as error:
-            raise CredentialValidationError(
-                str(error), error.summary, **error.context
-            ) from None
+        except CredentialPreparationError:
+            raise
         except ManagedConfigurationError as error:
-            raise CredentialValidationError(str(error)) from None
+            raise CredentialPreparationError(str(error)) from None
         except Exception as error:  # noqa: BLE001
             # Unexpected readers can expose payloads.
-            raise CredentialValidationError(
+            raise CredentialPreparationError(
                 f"Credential secret reader failed ({type(error).__name__})",
                 "Credential secret retrieval failed",
             ) from None
@@ -264,7 +250,7 @@ class ManagedJobs:
         logger.info("Job successfully picked up", extra=context)
         try:
             credentials, environment = self._load_managed_credentials(job)
-        except CredentialValidationError as error:
+        except CredentialPreparationError as error:
             logger.error(
                 "Cannot prepare managed job %s: %s. Reporting this job failed.",
                 job_id,

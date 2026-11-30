@@ -1,4 +1,10 @@
-"""Select a job handler and drive it with a single collection worker."""
+"""Run both BHE collection modes on one scheduler loop and worker.
+
+``src/scheduler.py`` selects the mode and loads its credentials. Standard
+Collection is the default and uses BHE client jobs. Managed mode runs Cloud
+Collection, a SpecterOps-hosted beta for enrolled BloodHound Enterprise customers
+that uses the BHE collector job queue.
+"""
 
 import logging
 import signal
@@ -21,7 +27,7 @@ POLL_INTERVAL = 30  # seconds; fixed poll/check-in cadence, must remain below BH
 
 
 class Service:
-    """Run BHE collection jobs until a shutdown signal arrives."""
+    """Drive the selected job handler through polling and shutdown."""
 
     def __init__(
         self,
@@ -41,18 +47,23 @@ class Service:
         self.bhe_uri = bhe_uri
         self.interval = interval
         self.exit = False
-        if managed is None:
-            managed = is_managed()
-        self.status = status if managed else None
         self.client = BloodHoundEnterprise(
             bhe_uri=bhe_uri,
             token_key=token_key,
             token_id=token_id,
             credential_refresh=credential_refresh,
         )
+
+        # Direct callers can omit the mode to use the configured default.
+        cloud_collection = is_managed() if managed is None else managed
+        self.mode_name = (
+            "Cloud Collection" if cloud_collection else "Standard Collection"
+        )
+        self.status = status if cloud_collection else None
         self.worker = CollectionWorker(collector_name, self.status)
-        self.jobs: ManagedJobs | StandardJobs
-        if managed:
+
+        self.jobs: StandardJobs | ManagedJobs
+        if cloud_collection:
             self.jobs = ManagedJobs(
                 self.client,
                 self.worker,
@@ -78,11 +89,13 @@ class Service:
         self.jobs.poll(self.interval)
 
     def _shutdown(self, *, after_poll: bool = False) -> None:
+        """Stop discovery and let the job handler decide when draining is done."""
         self.exit = True
         if self.status is not None:
             self.status.draining = True
         logger.info("Collection service stopping.")
         try:
+            # The handler returns the delay before its next drain attempt, or None when done.
             while (
                 delay := self.jobs.drain_once(self.interval, after_poll=after_poll)
             ) is not None:
@@ -97,7 +110,10 @@ class Service:
         signal.signal(signal.SIGINT, self._exit_handler)
         signal.signal(signal.SIGTERM, self._exit_handler)
         logger.info(
-            f"Service started, monitoring {self.bhe_uri} every {self.interval} seconds."
+            "%s service started, monitoring %s every %s seconds.",
+            self.mode_name,
+            self.bhe_uri,
+            self.interval,
         )
         after_poll = False
         try:

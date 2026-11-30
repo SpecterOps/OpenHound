@@ -447,7 +447,7 @@ def test_client_update_sends_metadata(mock_service, mock_bloodhound_api, monkeyp
 
 @pytest.mark.parametrize("managed", [False, True])
 def test_scheduler_start_routes_requests_by_mode(
-    make_service, mock_bloodhound_api, monkeypatch, managed
+    make_service, mock_bloodhound_api, monkeypatch, caplog, managed
 ):
     service = make_service(managed=managed)
     state = mock_bloodhound_api.app.state
@@ -461,14 +461,17 @@ def test_scheduler_start_routes_requests_by_mode(
 
     monkeypatch.setattr(scheduler_service.time, "sleep", next_poll)
 
-    service.start()
+    with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
+        service.start()
 
     if managed:
+        assert "Cloud Collection service started" in caplog.text
         assert state.client_update_payload is None
         assert state.management_available_requests == 0
         assert len(state.collector_job_queue_requests) == 1
         assert state.jobs_available_requests == state.jobs_current_requests == 0
     else:
+        assert "Standard Collection service started" in caplog.text
         assert state.client_update_payload is not None
         assert state.management_available_requests == 1
         assert state.collector_job_queue_requests == []

@@ -1,4 +1,4 @@
-"""BHE client jobs and support-bundle operations for the default mode."""
+"""BHE client jobs and support-bundle operations for Standard Collection."""
 
 import logging
 from pathlib import Path
@@ -18,6 +18,8 @@ logger = logging.getLogger("openhound.scheduler.service")
 
 
 class StandardJobs:
+    """Run and check in on jobs for a deployment-managed BHE client."""
+
     def __init__(
         self,
         client: BloodHoundEnterprise,

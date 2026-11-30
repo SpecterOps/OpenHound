@@ -1,13 +1,15 @@
 # Example configuration: https://bloodhound.specterops.io/openhound/enterprise#full-configuration-example
 [openhound]
+# Keep Standard Collection enabled for self-hosted deployments.
 managed = false
 # Docker images default saved runs to /var/lib/openhound/runs. To change that
 # path in Docker, override OPENHOUND__RUNS_DIRECTORY in the service environment.
 # For local Python development, opt in with a writable host path:
 # runs_directory = "/absolute/path/to/openhound-runs"
 
-# Managed deployments read BHE HMAC credentials from AWS Secrets Manager rather
-# than secrets.toml. The named secret must be a JSON object with token_id and
+# Cloud Collection is a SpecterOps-hosted private beta for enrolled Enterprise
+# customers. These deployments use OPENHOUND__MANAGED=true and read BHE HMAC
+# credentials from AWS Secrets Manager. The secret must contain token_id and
 # token_key fields. poll_interval controls the BHE scheduler cadence in seconds.
 # [openhound.aws_secrets_manager]
 # secret_name = "openhound/bhe-credentials"
@@ -24,7 +26,7 @@ request_max_attempts = 15
 request_backoff_factor = 1.3
 request_max_retry_delay = 900
 
-# Self-managed mode defaults to human-readable text; managed mode defaults to
+# Standard Collection defaults to human-readable text; Cloud Collection defaults to
 # structured JSON. To override either default, uncomment the line below (DLT
 # requires the value to be uppercase "JSON").
 # log_format = "JSON"
