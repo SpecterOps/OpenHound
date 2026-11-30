@@ -18,7 +18,7 @@ from dlt.common.configuration.specs import BaseConfiguration, CredentialsConfigu
 from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
 from dlt.common.configuration.utils import TraceLogContext
 
-from openhound.scheduler import service
+from openhound.scheduler import worker
 from openhound.scheduler.configuration import (
     ManagedConfigurationError,
     job_environment,
@@ -481,12 +481,12 @@ def test_worker_applies_configuration_before_collector_loading(
             ]
         )
 
-    monkeypatch.setattr(service.CollectorManager, "from_entrypoint", load_collectors)
+    monkeypatch.setattr(worker.CollectorManager, "from_entrypoint", load_collectors)
     monkeypatch.setattr(
-        service.dataflow,
+        worker.dataflow,
         "pipeline",
         lambda extension: {"settings": list(extension.dlt_source())},
     )
-    result = service._subprocess_collect("example", "job-1", params, secrets)
+    result = worker._subprocess_collect("example", "job-1", params, secrets)
     assert result.results["settings"] == observed
     assert observed[0]["secret_value"] == "retrieved-secret-value"
