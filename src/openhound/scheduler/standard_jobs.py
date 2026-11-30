@@ -18,7 +18,7 @@ logger = logging.getLogger("openhound.scheduler.service")
 
 
 class StandardJobs:
-    """Run and check in on jobs for a deployment-managed BHE client."""
+    """Run and check in on jobs for a Standard Collection BHE client."""
 
     def __init__(
         self,

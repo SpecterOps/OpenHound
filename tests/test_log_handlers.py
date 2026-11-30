@@ -182,7 +182,7 @@ def test_file_formatter_selection():
     )
 
 
-def test_managed_mode_writes_structured_file_logs(
+def test_cloud_mode_writes_structured_file_logs(
     tmp_path, monkeypatch, no_log_format_override
 ):
     """Managed mode should default rotating file logs to newline-delimited JSON."""
@@ -216,7 +216,7 @@ def test_managed_mode_writes_structured_file_logs(
         custom_logger.dlt_logger.handlers.clear()
 
 
-def test_explicit_log_format_overrides_managed_default(tmp_path, monkeypatch):
+def test_explicit_log_format_overrides_cloud_default(tmp_path, monkeypatch):
     """Operators can retain the existing runtime override in managed mode."""
     monkeypatch.setenv("OPENHOUND__MANAGED", "true")
     monkeypatch.setenv("RUNTIME__LOG_FORMAT", "text")
@@ -618,7 +618,7 @@ def logging_scheduler(configured_logger, monkeypatch):
     )
     monkeypatch.setattr(scheduler.client, "start_collector_job", lambda job_id: None)
     monkeypatch.setattr(
-        scheduler.client, "end_managed_job", lambda *args, **kwargs: None
+        scheduler.client, "end_collector_job", lambda *args, **kwargs: None
     )
     try:
         yield scheduler
@@ -629,7 +629,7 @@ def logging_scheduler(configured_logger, monkeypatch):
 def test_real_spawned_worker_routes_redacted_records_and_survives_replacement(
     logging_scheduler, configured_logger, tmp_path, monkeypatch
 ):
-    from openhound.scheduler.configuration import ManagedConfigurationError
+    from openhound.scheduler.configuration import CloudConfigurationError
 
     scheduler = logging_scheduler
     worker = scheduler.worker
@@ -668,7 +668,7 @@ def test_real_spawned_worker_routes_redacted_records_and_survives_replacement(
                     },
                 )
             if index == 1:
-                with pytest.raises(ManagedConfigurationError) as error:
+                with pytest.raises(CloudConfigurationError) as error:
                     worker.future.result(timeout=30)
                 assert WORKER_SECRET not in str(error.value)
             else:
@@ -777,7 +777,7 @@ def test_worker_logging_abrupt_termination_and_shutdown_do_not_hang(
             assert ready.wait(30), "worker did not begin forwarding records"
             # Kill a live producer while it is continuously forwarding records,
             # rather than only exercising orderly queue submissions before exit.
-            scheduler.jobs._abort_managed_job("job")
+            scheduler.jobs._abort_cloud_job("job")
             with pytest.raises(BrokenProcessPool):
                 future.result(timeout=30)
         finally:

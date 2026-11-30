@@ -16,8 +16,8 @@ from dlt.common.utils import update_dict_nested
 JobEnvironment = dict[str, str | None]
 
 
-class ManagedConfigurationError(ValueError):
-    """A managed configuration failure safe to report without its values."""
+class CloudConfigurationError(ValueError):
+    """A Cloud Collection configuration failure safe to report without its values."""
 
 
 @contextmanager
@@ -43,19 +43,19 @@ def _validate_document(document: dict[str, Any], *, allow_empty: bool = False) -
     # Check only the document boundary. DLT and the collector own setting names,
     # types, and values; custom TOML sections do not require framework changes.
     if not isinstance(document, dict) or (not document and not allow_empty):
-        raise ManagedConfigurationError(
+        raise CloudConfigurationError(
             "Cloud Collection job configuration must be a non-empty nested JSON object"
         )
     if any(not isinstance(value, dict) for value in document.values()):
         # Never include user-supplied keys or values: either can contain secrets.
-        raise ManagedConfigurationError(
+        raise CloudConfigurationError(
             "Cloud Collection job configuration must use nested TOML sections "
             "(for example sources.source.aws); flat configuration is not supported"
         )
 
 
 @contextmanager
-def managed_job_configuration(
+def cloud_job_configuration(
     params: dict[str, Any], secrets: dict[str, Any]
 ) -> Iterator[None]:
     """Resolve full-hierarchy JSON for one worker job, then restore its providers.
@@ -90,7 +90,7 @@ def managed_job_configuration(
             yield
     except ConfigurationException:
         # DLT coercion exceptions can include the value, even for credential fields.
-        raise ManagedConfigurationError(
+        raise CloudConfigurationError(
             "Cloud Collection job configuration could not be resolved; "
             "check setting types and required fields"
         ) from None

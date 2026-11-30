@@ -16,7 +16,7 @@ from openhound.config import is_cloud_collection
 from openhound.core.clients.aws_secrets_manager import AWSSecretsManager
 from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound_enterprise import BloodHoundEnterprise
-from openhound.scheduler.cloud_jobs import CloudJobs, PreparedManagedJob
+from openhound.scheduler.cloud_jobs import CloudJobs, PreparedCloudJob
 from openhound.scheduler.standard_jobs import StandardJobs
 from openhound.scheduler.status import SchedulerStatus
 from openhound.scheduler.worker import CollectionWorker
@@ -41,7 +41,7 @@ class Service:
         *,
         cloud_collection: bool | None = None,
         secrets_manager: AWSSecretsManager | None = None,
-        managed_job_runner: Callable[[PreparedManagedJob], None] | None = None,
+        cloud_job_runner: Callable[[PreparedCloudJob], None] | None = None,
         status: SchedulerStatus | None = None,
     ):
         self.bhe_uri = bhe_uri
@@ -72,7 +72,7 @@ class Service:
                 stopping=lambda: self._stopping,
                 status=self.status,
                 secrets_manager=secrets_manager,
-                managed_job_runner=managed_job_runner,
+                cloud_job_runner=cloud_job_runner,
             )
 
     @property
