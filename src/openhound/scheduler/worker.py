@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from queue import Empty
 from threading import Thread
 from typing import Any, BinaryIO
 
@@ -42,6 +43,10 @@ logger = logging.getLogger("openhound.scheduler.service")
 
 class ExtensionNotFoundError(Exception):
     """Raised when the configured collector extension cannot be found."""
+
+
+class _WorkerStartError(Exception):
+    """A worker launch failure with a message safe to report to BHE."""
 
 
 @dataclass
@@ -75,12 +80,20 @@ def _subprocess_collect(
     environment: JobEnvironment | None = None,
     *,
     on_phase: Callable[[str], None] | None = None,
+    on_staging: Callable[[Path], None] | None = None,
 ) -> Result:
     """Run the DLT pipeline for the specified collector in a subprocess.
 
     Loads the collector by name from Python entrypoints. Cloud Collection jobs stage
     OpenGraph files for delivery after collection completes.
     """
+    if (
+        cloud_collection
+        and multiprocessing.parent_process() is not None
+        and hasattr(os, "setpgid")
+    ):
+        # DLT subprocesses inherit the worker's group so abort can stop them too.
+        os.setpgid(0, 0)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # Context and redaction surround imports, configuration, pipeline setup, and
     # failure diagnostics. The queue handler applies them before serialization.
@@ -92,7 +105,13 @@ def _subprocess_collect(
     ):
         try:
             return _configured_worker_collect(
-                collector_name, job_id, params, secrets, cloud_collection, on_phase
+                collector_name,
+                job_id,
+                params,
+                secrets,
+                cloud_collection,
+                on_phase=on_phase,
+                on_staging=on_staging,
             )
         except CloudConfigurationError:
             # AWS failures were diagnosed inside the SDK logging controls;
@@ -128,7 +147,9 @@ def _configured_worker_collect(
     params: dict[str, Any] | None,
     secrets: dict[str, Any] | None,
     cloud_collection: bool,
-    on_phase: Callable[[str], None] | None = None,
+    *,
+    on_phase: Callable[[str], None] | None,
+    on_staging: Callable[[Path], None] | None,
 ) -> Result:
     configured = params is not None or secrets is not None
     # Retain SDK logging and source-credential isolation; authentication belongs
@@ -146,9 +167,9 @@ def _configured_worker_collect(
     # Install configuration before importing collectors or constructing pipelines:
     # both can resolve DLT settings. Always remove it, including on worker failure.
     with configuration:
-        if on_phase is None:
-            return _collect_in_worker(collector_name, job_id, cloud_collection)
-        return _collect_in_worker(collector_name, job_id, cloud_collection, on_phase)
+        return _collect_in_worker(
+            collector_name, job_id, cloud_collection, on_phase, on_staging=on_staging
+        )
 
 
 def _collect_in_worker(
@@ -156,6 +177,8 @@ def _collect_in_worker(
     job_id: int | str,
     cloud_collection: bool,
     on_phase: Callable[[str], None] | None = None,
+    *,
+    on_staging: Callable[[Path], None] | None = None,
 ) -> Result:
     available_collectors = CollectorManager.from_entrypoint()
 
@@ -212,6 +235,9 @@ def _collect_in_worker(
                 options: dict[str, Any] = {}
                 if output_path is not None or saved_run is not None:
                     options["output_path"] = output_path
+                if output_path is not None and on_staging is not None:
+                    # Publish before writing any graph data, even if no Result returns.
+                    on_staging(output_path)
                 if saved_run is not None:
                     options["saved_run"] = saved_run
                 if on_phase is not None:
@@ -245,6 +271,7 @@ class CollectionWorker:
         self.status = status
         self.job_running: int | str | None = None
         self.future: Future[Result] | None = None
+        self._staged_output: Any = None
         self._phase_queue: Any = None
         self._phase_listener: Thread | None = None
         self._worker_context = multiprocessing.get_context("spawn")
@@ -290,7 +317,7 @@ class CollectionWorker:
         self,
         job_id: int | str,
         *,
-        report_failure: Callable[[str], object],
+        report_failure: Callable[[str], object] | None = None,
         params: dict[str, Any] | None = None,
         secrets: dict[str, Any] | None = None,
         cloud_collection: bool = False,
@@ -305,6 +332,11 @@ class CollectionWorker:
                 report_worker_phase, self._phase_queue, attempt
             )
         try:
+            if cloud_collection:
+                manager = self._worker_logging.manager
+                assert manager is not None
+                self._staged_output = manager.Queue()
+                options["on_staging"] = self._staged_output.put
             self.future = self.executor.submit(
                 _subprocess_collect,
                 self.collector_name,
@@ -319,27 +351,44 @@ class CollectionWorker:
             logger.exception("Failed to submit job %s: process pool is broken.", job_id)
             try:
                 self._reset_executor()
-                report_failure(
-                    f"Failed to start collector '{self.collector_name}': worker pool was broken"
-                )
-            finally:
-                self.release()
+            except Exception:
+                if report_failure is not None:
+                    self.release()
+                    raise
+                logger.exception("Error recreating the collection executor.")
+            self._fail_start(
+                f"Failed to start collector '{self.collector_name}': worker pool was broken",
+                report_failure,
+            )
         except Exception as error:
             logger.error(
                 "Failed to submit job %s.",
                 job_id,
                 extra={"job_id": job_id, "error_type": type(error).__name__},
             )
-            try:
-                report_failure(f"Failed to start collector '{self.collector_name}'")
-            finally:
-                self.release()
-            raise
+            self._fail_start(
+                f"Failed to start collector '{self.collector_name}'", report_failure
+            )
+            if report_failure is not None:
+                raise
         else:
             if attempt is not None and self.status is not None:
                 self.future.add_done_callback(
                     partial(self._worker_finished, self.status, attempt)
                 )
+
+    def _fail_start(
+        self, message: str, report_failure: Callable[[str], object] | None
+    ) -> None:
+        if report_failure is None:
+            # Let the job handler report and retry this like any other result.
+            self.future = Future()
+            self.future.set_exception(_WorkerStartError(message))
+            return
+        try:
+            report_failure(message)
+        finally:
+            self.release()
 
     @staticmethod
     def _worker_finished(
@@ -362,6 +411,8 @@ class CollectionWorker:
         assert future is not None
         try:
             result = future.result()
+        except _WorkerStartError as error:
+            return None, str(error)
         except ExtensionNotFoundError:
             logger.error(
                 f"Collector '{self.collector_name}' not found. Marking job as failed."
@@ -400,21 +451,36 @@ class CollectionWorker:
 
     def release(self, result: Result | None = None) -> None:
         """Discard the finished job and any staged output supplied by its handler."""
-        if result is not None and result.output_path is not None:
-            try:
-                shutil.rmtree(result.output_path)
-            except OSError:
-                logger.exception("Unable to remove output for job %s.", result.job_id)
-        self.future = None
-        self.job_running = None
+        try:
+            if result is not None and result.output_path is not None:
+                self._remove_output(result.output_path)
+        finally:
+            self._staged_output = None
+            self.future = None
+            self.job_running = None
+
+    def _remove_output(self, path: Path) -> None:
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.exception("Unable to remove output for job %s.", self.job_running)
 
     def abort(self) -> None:
         """Kill and reap the worker, discard its result, and replace the pool."""
         future = self.future
-        processes = list((self.executor._processes or {}).values())
         try:
+            processes = list((self.executor._processes or {}).values())
             for process in processes:
                 try:
+                    if hasattr(os, "killpg") and process.pid is not None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass  # The worker may not have entered its group yet.
+                        else:
+                            continue
                     process.kill()
                 except OSError:
                     logger.exception("Unable to kill worker process.")
@@ -431,6 +497,15 @@ class CollectionWorker:
                 and future.exception() is None
             ):
                 result = future.result()
+            if result is None and self._staged_output is not None:
+                try:
+                    output = self._staged_output.get_nowait()
+                except Empty:
+                    pass
+                except (OSError, EOFError):
+                    logger.exception("Unable to read the staged collection path.")
+                else:
+                    self._remove_output(output)
             self.release(result)
             self.executor = self._create_executor()
 

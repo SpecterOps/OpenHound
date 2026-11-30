@@ -73,7 +73,8 @@ def test_upload_rejects_legacy_numeric_job_id_before_request(monkeypatch):
         client.upload_cloud_collector_job_data("123", b"{}", "application/json")
 
 
-def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
+@pytest.mark.parametrize("deferred", [False, True], ids=["direct", "deferred"])
+def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch, deferred):
     import base64
     import hashlib
     import hmac
@@ -110,5 +111,11 @@ def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
         "old-id",
         credential_refresh=lambda: BHECredentials("new-key", "new-id"),
     )
-    client.upload_cloud_collector_job_data(JOB_ID, stream)
+
+    def run_attempt(prepare_attempt, body):
+        prepare_attempt()(body)
+
+    client.upload_cloud_collector_job_data(
+        JOB_ID, stream, run_attempt=run_attempt if deferred else None
+    )
     assert calls == ["bhesignature old-id", "bhesignature new-id"]
