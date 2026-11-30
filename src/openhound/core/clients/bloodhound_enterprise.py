@@ -7,7 +7,9 @@ import math
 import socket
 import time
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 from urllib.parse import quote
@@ -62,6 +64,11 @@ MANAGED_JOB_CLAIM_CONNECT_TIMEOUT_SECONDS = 10
 MANAGED_JOB_CLAIM_READ_TIMEOUT_SECONDS = 20
 
 T = TypeVar("T")
+type RequestBody = bytes | BinaryIO | None
+type CollectorJobRequest = Callable[[RequestBody], object]
+type CollectorJobRequestRunner = Callable[
+    [Callable[[], CollectorJobRequest], RequestBody], None
+]
 
 
 def _safe_collector_request_error(error: Exception) -> Exception:
@@ -93,33 +100,70 @@ class BloodHoundEnterprise(BloodHound):
         timeout: tuple[float, float] | None = None,
     ):
         """Make a BHE request, refreshing Cloud Collection credentials once after a 401."""
+        send = partial(
+            super().request,
+            method=method,
+            path=path,
+            body=body,
+            extra_headers=extra_headers,
+            timeout=timeout,
+        )
+        return self._request_with_credential_refresh(send, body)
+
+    def _request_with_credential_refresh(
+        self, send: Callable[[], T], body: RequestBody
+    ) -> T:
         position = (
             body.tell() if body is not None and not isinstance(body, bytes) else None
         )
         try:
-            return super().request(
-                method=method,
-                path=path,
-                body=body,
-                extra_headers=extra_headers,
-                timeout=timeout,
-            )
+            return send()
         except BloodHoundHTTPError as error:
             if error.code != 401 or self._credential_refresh is None:
                 raise
 
         if body is not None and not isinstance(body, bytes) and position is not None:
             body.seek(position)
-        logger.info("BHE authentication failed; refreshing Cloud Collection credentials.")
+        logger.info(
+            "BHE authentication failed; refreshing Cloud Collection credentials."
+        )
         credentials = self._credential_refresh()
         self.token_key = credentials.token_key
         self.token_id = credentials.token_id
-        return super().request(
-            method=method,
-            path=path,
-            body=body,
-            extra_headers=extra_headers,
-            timeout=timeout,
+        return send()
+
+    def _send_collector_job_request(
+        self,
+        path: str,
+        body: RequestBody,
+        timeout: tuple[float, float],
+        *,
+        extra_headers: dict[str, str] | None = None,
+        run_attempt: CollectorJobRequestRunner | None,
+    ) -> None:
+        if run_attempt is None:
+            self.request(
+                method="POST",
+                path=path,
+                body=body,
+                extra_headers=extra_headers,
+                timeout=timeout,
+            )
+            return
+
+        def prepare_attempt() -> CollectorJobRequest:
+            # Take a credential snapshot after the scheduler's pre-request check.
+            client = BloodHound(self.token_key, self.token_id, self.base_uri)
+            return partial(
+                client.request,
+                "POST",
+                path,
+                extra_headers=extra_headers,
+                timeout=timeout,
+            )
+
+        self._request_with_credential_refresh(
+            lambda: run_attempt(prepare_attempt, body), body
         )
 
     @property
@@ -257,6 +301,8 @@ class BloodHoundEnterprise(BloodHound):
         outcome: ManagedJobOutcome,
         failure_message: str | None = None,
         metadata: dict[str, Any] | None = None,
+        *,
+        run_attempt: CollectorJobRequestRunner | None = None,
     ) -> None:
         """End a claimed Cloud Collection job."""
         path = f"/api/v2/collie-job-queue/{job_id}/end"
@@ -291,15 +337,17 @@ class BloodHoundEnterprise(BloodHound):
             )
 
             try:
-                self.request(
-                    method="POST",
+                self._send_collector_job_request(
                     path=path,
                     body=body,
                     timeout=(
                         MANAGED_JOB_END_CONNECT_TIMEOUT_SECONDS,
                         MANAGED_JOB_END_READ_TIMEOUT_SECONDS,
                     ),
+                    run_attempt=run_attempt,
                 )
+            except CancelledError:
+                raise
             except Exception as error:  # noqa: BLE001 - redact provider errors
                 if isinstance(error, BloodHoundHTTPError) and error.code == 404:
                     logger.info(
@@ -362,6 +410,8 @@ class BloodHoundEnterprise(BloodHound):
         data: bytes | BinaryIO,
         content_type: str = "application/json",
         content_encoding: str | None = None,
+        *,
+        run_attempt: CollectorJobRequestRunner | None = None,
     ) -> None:
         """Upload one data file before ending a running Cloud Collection job.
 
@@ -372,12 +422,12 @@ class BloodHoundEnterprise(BloodHound):
         headers = {"Content-Type": content_type}
         if content_encoding is not None:
             headers["Content-Encoding"] = content_encoding
-        self.request(
-            method="POST",
+        self._send_collector_job_request(
             path=f"/api/v2/collie-job-queue/{job_id}/ingest",
             body=data,
             extra_headers=headers,
             timeout=(10, 120),
+            run_attempt=run_attempt,
         )
 
     @property
