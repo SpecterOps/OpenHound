@@ -1,11 +1,11 @@
 from contextlib import nullcontext
 
 import scheduler
-from openhound.config import ManagedBHEConfig
+from openhound.config import CloudBHEConfig
 from openhound.core.clients.bhe_credentials import BHECredentials
 
 
-def test_managed_scheduler_loads_aws_secret_before_starting_service(monkeypatch):
+def test_cloud_collection_loads_aws_secret_before_starting_service(monkeypatch):
     constructed = []
     started = []
     snapshots = []
@@ -34,11 +34,11 @@ def test_managed_scheduler_loads_aws_secret_before_starting_service(monkeypatch)
         return nullcontext()
 
     monkeypatch.setattr(scheduler, "serve_status", serve_status)
-    monkeypatch.setattr(scheduler.config, "is_managed", lambda: True)
+    monkeypatch.setattr(scheduler.config, "is_cloud_collection", lambda: True)
     monkeypatch.setattr(
         scheduler.config,
-        "get_managed_bhe_config",
-        lambda: ManagedBHEConfig(secret_name="production/bhe", poll_interval=45),
+        "get_cloud_bhe_config",
+        lambda: CloudBHEConfig(secret_name="production/bhe", poll_interval=45),
     )
     monkeypatch.setattr(
         scheduler.dlt,
@@ -61,14 +61,14 @@ def test_managed_scheduler_loads_aws_secret_before_starting_service(monkeypatch)
     assert started[0]["token_id"] == "aws-id"
     assert started[0]["collector_name"] == "collector"
     assert started[0]["interval"] == 45
-    assert started[0]["managed"] is True
+    assert started[0]["cloud_collection"] is True
     assert started[0]["credential_refresh"]() == BHECredentials(
         token_id="refreshed-id", token_key="refreshed-key"
     )
     assert started[1] == "started"
 
 
-def test_unmanaged_scheduler_uses_dlt_secrets_without_credential_refresh(monkeypatch):
+def test_standard_collection_uses_dlt_secrets_without_credential_refresh(monkeypatch):
     started = []
 
     class FakeService:
@@ -79,9 +79,9 @@ def test_unmanaged_scheduler_uses_dlt_secrets_without_credential_refresh(monkeyp
             started.append("started")
 
     def unexpected_aws_credentials(*args, **kwargs):
-        raise AssertionError("unmanaged scheduler must not load AWS credentials")
+        raise AssertionError("Standard Collection must not load AWS credentials")
 
-    monkeypatch.setattr(scheduler.config, "is_managed", lambda: False)
+    monkeypatch.setattr(scheduler.config, "is_cloud_collection", lambda: False)
     monkeypatch.setattr(
         scheduler.dlt,
         "config",
@@ -110,7 +110,7 @@ def test_unmanaged_scheduler_uses_dlt_secrets_without_credential_refresh(monkeyp
             "token_id": "dlt-id",
             "collector_name": "collector",
             "interval": 30,
-            "managed": False,
+            "cloud_collection": False,
         },
         "started",
     ]

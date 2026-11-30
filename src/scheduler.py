@@ -15,10 +15,10 @@ logger = logging.getLogger(__name__)
 
 def start() -> None:
     """Select the mode before loading its credentials and starting the service."""
-    if not config.is_managed():
+    if not config.is_cloud_collection():
         _start_standard()
     else:
-        _start_managed()
+        _start_cloud_collection()
 
 
 def _start_standard() -> None:
@@ -34,11 +34,11 @@ def _start_standard() -> None:
         token_id=token_id,
         collector_name=collector_name,
         interval=POLL_INTERVAL,
-        managed=False,
+        cloud_collection=False,
     ).start()
 
 
-def _start_managed() -> None:
+def _start_cloud_collection() -> None:
     """Bootstrap a SpecterOps-hosted Cloud Collection beta deployment."""
     status = SchedulerStatus()
 
@@ -53,10 +53,10 @@ def _start_managed() -> None:
             collector_name = dlt.config[
                 "destination.bloodhoundenterprise.collector_name"
             ]
-            managed_config = config.get_managed_bhe_config()
-            credentials = AWSBHECredentials(managed_config.secret_name)
+            cloud_config = config.get_cloud_bhe_config()
+            credentials = AWSBHECredentials(cloud_config.secret_name)
             current_credentials = credentials.poll_until_available(
-                managed_config.poll_interval,
+                cloud_config.poll_interval,
                 wait_for_shutdown=status.wait_for_shutdown,
             )
             if current_credentials is None or status.draining:
@@ -68,9 +68,9 @@ def _start_managed() -> None:
                 token_key=current_credentials.token_key,
                 token_id=current_credentials.token_id,
                 collector_name=collector_name,
-                interval=managed_config.poll_interval,
+                interval=cloud_config.poll_interval,
                 credential_refresh=credentials.refresh,
-                managed=True,
+                cloud_collection=True,
                 status=status,
             ).start()
     finally:

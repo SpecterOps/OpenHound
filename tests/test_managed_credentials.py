@@ -8,7 +8,7 @@ import pytest
 from botocore.exceptions import ClientError, ParamValidationError
 
 from openhound.scheduler import credentials
-from openhound.scheduler.configuration import ManagedConfigurationError
+from openhound.scheduler.configuration import CloudConfigurationError
 
 
 @pytest.mark.parametrize("identifier", [None, "external-reference"])
@@ -103,8 +103,8 @@ def test_collection_sdk_failures_keep_safe_diagnostics(caplog, wrapped, sdk_erro
 
     with (
         caplog.at_level(logging.DEBUG),
-        pytest.raises(ManagedConfigurationError) as error,
-        credentials.managed_collection_configuration({"custom": {"enabled": True}}, {}),
+        pytest.raises(CloudConfigurationError) as error,
+        credentials.cloud_collection_configuration({"custom": {"enabled": True}}, {}),
     ):
         try:
             raise failure
@@ -114,7 +114,7 @@ def test_collection_sdk_failures_keep_safe_diagnostics(caplog, wrapped, sdk_erro
             raise
 
     record = next(
-        r for r in caplog.records if "Managed collection failed" in r.getMessage()
+        r for r in caplog.records if "Cloud Collection failed" in r.getMessage()
     )
     assert record.levelno == logging.ERROR
     assert record.sdk_exception_type == type(failure).__name__
@@ -130,7 +130,7 @@ def test_collection_sdk_failures_keep_safe_diagnostics(caplog, wrapped, sdk_erro
         assert value not in caplog.text
         assert all(value not in repr(r.__dict__) for r in caplog.records)
         assert value not in "".join(traceback.format_exception(error.value))
-    assert str(error.value) == "Managed collection failed; check worker logs"
+    assert str(error.value) == "Cloud Collection failed; check worker logs"
 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["success", "failure"])
@@ -158,8 +158,8 @@ def test_collection_suppresses_sdk_debug_handlers_and_restores_logging(
 
         with (
             caplog.at_level(logging.DEBUG),
-            pytest.raises(ManagedConfigurationError) if failed else nullcontext(),
-            credentials.managed_collection_configuration(
+            pytest.raises(CloudConfigurationError) if failed else nullcontext(),
+            credentials.cloud_collection_configuration(
                 {"custom": {"enabled": True}}, {}
             ),
         ):

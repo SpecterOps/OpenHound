@@ -24,12 +24,12 @@ from openhound.core.manager import CollectorManager
 from openhound.core.runs import SavedRun
 from openhound.scheduler import dataflow
 from openhound.scheduler.configuration import (
+    CloudConfigurationError,
     JobEnvironment,
-    ManagedConfigurationError,
+    cloud_job_configuration,
     job_environment,
-    managed_job_configuration,
 )
-from openhound.scheduler.credentials import managed_collection_configuration
+from openhound.scheduler.credentials import cloud_collection_configuration
 from openhound.scheduler.status import (
     SchedulerStatus,
     receive_worker_phases,
@@ -71,14 +71,14 @@ def _subprocess_collect(
     job_id: int | str,
     params: dict[str, Any] | None = None,
     secrets: dict[str, Any] | None = None,
-    managed: bool = False,
+    cloud_collection: bool = False,
     environment: JobEnvironment | None = None,
     *,
     on_phase: Callable[[str], None] | None = None,
 ) -> Result:
     """Run the DLT pipeline for the specified collector in a subprocess.
 
-    Loads the collector by name from Python entrypoints. Managed jobs stage
+    Loads the collector by name from Python entrypoints. Cloud Collection jobs stage
     OpenGraph files for delivery after collection completes.
     """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -92,9 +92,9 @@ def _subprocess_collect(
     ):
         try:
             return _configured_worker_collect(
-                collector_name, job_id, params, secrets, managed, on_phase
+                collector_name, job_id, params, secrets, cloud_collection, on_phase
             )
-        except ManagedConfigurationError:
+        except CloudConfigurationError:
             # AWS failures were diagnosed inside the SDK logging controls;
             # configuration-resolution failures deliberately omit their values.
             logger.exception("Worker configuration or collection failed")
@@ -104,9 +104,9 @@ def _subprocess_collect(
             raise
         except Exception:
             logger.exception("Collection worker failed")
-            if managed:
-                raise ManagedConfigurationError(
-                    "Managed collection failed; check worker logs"
+            if cloud_collection:
+                raise CloudConfigurationError(
+                    "Cloud Collection failed; check worker logs"
                 ) from None
             raise
 
@@ -127,7 +127,7 @@ def _configured_worker_collect(
     job_id: int | str,
     params: dict[str, Any] | None,
     secrets: dict[str, Any] | None,
-    managed: bool,
+    cloud_collection: bool,
     on_phase: Callable[[str], None] | None = None,
 ) -> Result:
     configured = params is not None or secrets is not None
@@ -136,9 +136,9 @@ def _configured_worker_collect(
     # TODO: Revisit job-key branching after the platform-wide credential delivery
     #  design is agreed; worker isolation and safe logging remain platform-owned.
     configure = (
-        managed_collection_configuration
-        if managed and collector_name == "aws"
-        else managed_job_configuration
+        cloud_collection_configuration
+        if cloud_collection and collector_name == "aws"
+        else cloud_job_configuration
     )
     configuration = (
         configure(params or {}, secrets or {}) if configured else nullcontext()
@@ -147,14 +147,14 @@ def _configured_worker_collect(
     # both can resolve DLT settings. Always remove it, including on worker failure.
     with configuration:
         if on_phase is None:
-            return _collect_in_worker(collector_name, job_id, managed)
-        return _collect_in_worker(collector_name, job_id, managed, on_phase)
+            return _collect_in_worker(collector_name, job_id, cloud_collection)
+        return _collect_in_worker(collector_name, job_id, cloud_collection, on_phase)
 
 
 def _collect_in_worker(
     collector_name: str,
     job_id: int | str,
-    managed: bool,
+    cloud_collection: bool,
     on_phase: Callable[[str], None] | None = None,
 ) -> Result:
     available_collectors = CollectorManager.from_entrypoint()
@@ -191,14 +191,14 @@ def _collect_in_worker(
                     collector=collector.name,
                     collector_version=collector_version,
                     job_id=job_id,
-                    mode="write" if managed else "ingest",
+                    mode="write" if cloud_collection else "ingest",
                     bhe_url=dlt.config.get("destination.bloodhoundenterprise.url", str),
                 )
                 if runs_directory
                 else None
             )
             output_path = None
-            if managed:
+            if cloud_collection:
                 output_path = (
                     saved_run.graph
                     if saved_run
@@ -293,7 +293,7 @@ class CollectionWorker:
         report_failure: Callable[[str], object],
         params: dict[str, Any] | None = None,
         secrets: dict[str, Any] | None = None,
-        managed: bool = False,
+        cloud_collection: bool = False,
         environment: JobEnvironment | None = None,
         attempt: str | None = None,
     ) -> None:
@@ -309,10 +309,10 @@ class CollectionWorker:
                 _subprocess_collect,
                 self.collector_name,
                 job_id,
-                dict(params or {}) if managed else None,
-                dict(secrets or {}) if managed else None,
-                *((True,) if managed else ()),
-                *((dict(environment),) if managed and environment else ()),
+                dict(params or {}) if cloud_collection else None,
+                dict(secrets or {}) if cloud_collection else None,
+                *((True,) if cloud_collection else ()),
+                *((dict(environment),) if cloud_collection and environment else ()),
                 **options,
             )
         except BrokenProcessPool:
@@ -367,10 +367,10 @@ class CollectionWorker:
                 f"Collector '{self.collector_name}' not found. Marking job as failed."
             )
             return None, f"Collector '{self.collector_name}' not found"
-        except ManagedConfigurationError as error:
+        except CloudConfigurationError as error:
             message = str(error)
             logger.error(
-                "Managed job %s configuration is invalid: %s",
+                "Cloud Collection job %s configuration is invalid: %s",
                 self.job_running,
                 message,
                 extra={
