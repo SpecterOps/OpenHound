@@ -1,23 +1,27 @@
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import dlt
-from dlt.sources.filesystem import filesystem as filesystemsource
-from dlt.sources.filesystem import read_jsonl
+from dlt.common.json import json
+from dlt.common.libs.pyarrow import is_arrow_item
+from dlt.common.libs.pydantic import pydantic_to_table_schema_columns
 
 from openhound.core.asset import BaseAsset
 from openhound.core.lookup import LookupManager
+from openhound.core.storage import FileFormat, TableFormat
+from openhound.sources.resource_files.source import ReaderSettings, resource_files
 
 from .entries import GraphContent
 
 # DLT page boundary; partial pages flush per input file.
-READ_JSONL_PAGE_SIZE = 1000
+READ_PAGE_SIZE = 1000
 
 
 @dataclass
 class GraphResource:
     table: str
-    model: BaseAsset
+    model: type[BaseAsset]
 
 
 def _generate_graph_content(
@@ -29,6 +33,11 @@ def _generate_graph_content(
 ):
     """Convert one DLT page into bounded OpenGraph batches."""
     edge_parts = []
+    json_fields = {
+        name
+        for name, column in pydantic_to_table_schema_columns(model).items()
+        if column["data_type"] == "json"
+    }
 
     def serialize(content):
         if hasattr(content, "model_dump"):
@@ -36,6 +45,12 @@ def _generate_graph_content(
         return asdict(content)
 
     for resource in resources:
+        resource = {
+            name: json.loads(value)
+            if name in json_fields and isinstance(value, str)
+            else value
+            for name, value in resource.items()
+        }
         parsed_resource = model(**resource)
         if apply_context:
             apply_context(parsed_resource)
@@ -69,9 +84,27 @@ def opengraph(
     extras: dict | None = None,
     batch_size: int = 150,
     source_kind: str | None = None,
+    file_type: FileFormat | None = None,
+    glob: str | None = None,
+    chunksize: int = READ_PAGE_SIZE,
+    table_format: TableFormat | None = None,
 ):
     if batch_size <= 0:
         raise ValueError("batch_size must be greater than zero")
+    reader_settings = ReaderSettings(
+        file_type=file_type, glob=glob, chunksize=chunksize, table_format=table_format
+    )
+    if not graph_resources:
+        return
+
+    readers = resource_files(
+        root=Path(bucket_url),
+        resources={
+            f"{resource.model.__name__.lower()}_input": resource.table
+            for resource in graph_resources
+        },
+        **reader_settings.model_dump(),
+    )
 
     def apply_context(obj):
         obj._lookup = lookup
@@ -79,13 +112,12 @@ def opengraph(
 
     for graph_resource in graph_resources:
         table_name = f"{graph_resource.model.__name__.lower()}_fs"
-        reader = filesystemsource(
-            bucket_url=bucket_url,
-            file_glob=f"{graph_resource.table}/**/*.jsonl.gz",
-        ) | read_jsonl(chunksize=READ_JSONL_PAGE_SIZE)
+        reader = readers.resources[f"{graph_resource.model.__name__.lower()}_input"]
 
         @dlt.transformer(parallelized=False, name=table_name, columns=GraphContent)
         def generate_graph(resources, model, apply_context: Callable | None = None):
+            if is_arrow_item(resources):
+                resources = resources.to_pylist()
             yield from _generate_graph_content(
                 resources, model, batch_size, apply_context, source_kind=source_kind
             )

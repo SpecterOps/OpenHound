@@ -11,7 +11,8 @@ from dlt.pipeline.pipeline import Pipeline
 from openhound.core.logging import logger_override
 from openhound.core.pipeline import BasePipeline
 from openhound.core.progress import Progress
-from openhound.sources.resource_files.source import resource_files
+from openhound.core.storage import FileFormat, TableFormat
+from openhound.sources.resource_files.source import ReaderSettings, resource_files
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,10 @@ class PreProcessor(BasePipeline):
         output_file: Path,
         transformer: Callable[[duckdb.DuckDBPyConnection], None] | None = None,
         progress: Progress = Progress.tqdm,
+        file_type: FileFormat | None = None,
+        glob: str | None = None,
+        table_format: TableFormat | None = None,
+        chunksize: int = 1000,
     ):
         """Create a preprocessor that stores previously collected resources inside a DuckDB lookup database. The database can be used
         during the OpenGraph convertion for pre-processing.
@@ -60,6 +65,12 @@ class PreProcessor(BasePipeline):
             transformer (Callable, optional): Optional transformation function that takes a DuckDB connection and performs transformations.
             progress (Literal["tqdm", "log", "alive_progress"], optional): Progress backend. Log is preferred for production use and alive_progress for interactive use.
         """
+        self.reader = ReaderSettings(
+            file_type=file_type,
+            glob=glob,
+            table_format=table_format,
+            chunksize=chunksize,
+        )
         self.name = name
         self.progress = progress
         self.input_path = input_path
@@ -85,7 +96,9 @@ class PreProcessor(BasePipeline):
         self, resources: dict[str, str], filters: Callable | None = None
     ) -> LoadInfo:
         """Run DLT pipeline to load resources into DuckDB and apply optional transformations."""
-        source = resource_files(self.input_path, resources=resources)
+        source = resource_files(
+            self.input_path, resources=resources, **self.reader.model_dump()
+        )
         logger_override.set_handler(self.name)
         result = self._run(source, write_disposition="replace")
 

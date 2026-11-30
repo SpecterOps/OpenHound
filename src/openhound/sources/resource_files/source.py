@@ -37,12 +37,12 @@ class ReaderSettings(BaseModel):
 
 @dlt.source(name="resource_files", max_table_nesting=0)
 def resource_files(
-        root: Path,
-        resources: dict[str, str],
-        glob: str | None = None,
-        file_type: FileFormat | None = None,
-        table_format: TableFormat | None = None,
-        chunksize: int = 1000,
+    root: Path,
+    resources: dict[str, str],
+    glob: str | None = None,
+    file_type: FileFormat | None = None,
+    table_format: TableFormat | None = None,
+    chunksize: int = 1000,
 ) -> Generator[DltResource, None, None]:
     settings = ReaderSettings(
         file_type=file_type, table_format=table_format, chunksize=chunksize, glob=glob
@@ -69,4 +69,5 @@ def resource_files(
             yield dlt.resource(
                 dataset[table_name].iter_arrow(chunk_size=settings.chunksize),
                 name=resource_name,
+                columns=dataset.schema.tables[table_name]["columns"],
             )

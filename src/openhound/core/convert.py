@@ -14,9 +14,11 @@ from openhound.core.logging import logger_override
 from openhound.core.lookup import LookupManager
 from openhound.core.pipeline import BasePipeline
 from openhound.core.progress import Progress
+from openhound.core.storage import FileFormat, TableFormat
 from openhound.destinations.bloodhound_enterprise.destination import ingest
 from openhound.destinations.opengraph.destination import opengraph_file
 from openhound.sources.opengraph.source import GraphResource, opengraph
+from openhound.sources.resource_files.source import ReaderSettings
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +40,17 @@ class Converter(BasePipeline):
         source_kind: str | None = None,
         progress: Progress = Progress.tqdm,
         method: Method = Method.write,
+        file_type: FileFormat | None = None,
+        glob: str | None = None,
+        table_format: TableFormat | None = None,
+        chunksize: int = 1000,
     ):
+        self.reader = ReaderSettings(
+            file_type=file_type,
+            glob=glob,
+            table_format=table_format,
+            chunksize=chunksize,
+        )
         self.name = name
         self.input_path = input_path
         self.output_path = output_path
@@ -70,7 +82,7 @@ class Converter(BasePipeline):
     def run(
         self,
         source_object: DltSource,
-        graph_resources: list[BaseAsset],
+        graph_resources: list[type[BaseAsset]],
         extra_context: dict,
         **kwargs,
     ) -> LoadInfo:
@@ -100,6 +112,7 @@ class Converter(BasePipeline):
                 bucket_url=str(self.input_path),
                 extras=extra_context,
                 source_kind=self.source_kind,
+                **self.reader.model_dump(),
             )
         )
 

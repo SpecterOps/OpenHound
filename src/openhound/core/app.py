@@ -46,6 +46,26 @@ InputPath = Annotated[
 
 DEFAULT_LOOKUP_FILE = Path("lookup.duckdb")
 
+ReaderFileType = Annotated[
+    FileFormat | None,
+    typer.Option(help="Raw file type for manual reading (requires --glob)"),
+]
+ReaderGlob = Annotated[
+    str | None,
+    typer.Option(
+        help="Glob relative to each resource directory; uses JSONL unless --file-type is set"
+    ),
+]
+ReaderTableFormat = Annotated[
+    TableFormat | None,
+    typer.Option(
+        help="Table format for dataset reading; cannot be combined with manual file options"
+    ),
+]
+ReaderChunkSize = Annotated[
+    int, typer.Option(min=1, help="Maximum number of input rows per reader batch")
+]
+
 
 class Contract(str, Enum):
     evolve = "evolve"
@@ -82,7 +102,7 @@ class OpenHound:
         self.dlt_transformers: list[DltResource] = []
 
         # Store the graph definitions for this source
-        self.assets: list[BaseAsset] = []
+        self.assets: list[type[BaseAsset]] = []
         self.nodes: list[NodeDef] = []
         self.edges: list[EdgeDef] = []
 
@@ -189,6 +209,10 @@ class OpenHound:
                 lookup_file: Path = DEFAULT_LOOKUP_FILE,
                 progress: Progress = Progress.tqdm,
                 method: Method = Method.write,
+                file_type: FileFormat | None = None,
+                glob: str | None = None,
+                table_format: TableFormat | None = None,
+                chunksize: int = 1000,
             ) -> LoadInfo:
                 lookup_session = None
                 if lookup:
@@ -198,15 +222,25 @@ class OpenHound:
                 if isinstance(progress, str):
                     progress = Progress(progress)
 
-                converter = Converter(
-                    name=self.name,
-                    source_kind=self.source_kind,
-                    input_path=input_path,
-                    output_path=output_path,
-                    lookup=lookup_session,
-                    progress=progress,
-                    method=method,
-                )
+                try:
+                    converter = Converter(
+                        name=self.name,
+                        source_kind=self.source_kind,
+                        input_path=input_path,
+                        output_path=output_path,
+                        lookup=lookup_session,
+                        progress=progress,
+                        method=method,
+                        file_type=file_type,
+                        glob=glob,
+                        table_format=table_format,
+                        chunksize=chunksize,
+                    )
+                except ValidationError as error:
+                    raise typer.BadParameter(
+                        str(error),
+                        param_hint="--file-type / --glob / --table-format / --chunksize",
+                    ) from error
 
                 source_method, extra_context = func(
                     ConvertContext(
@@ -248,6 +282,10 @@ class OpenHound:
                         help="DuckDB lookup file path",
                     ),
                 ] = DEFAULT_LOOKUP_FILE,
+                file_type: ReaderFileType = None,
+                glob: ReaderGlob = None,
+                table_format: ReaderTableFormat = None,
+                chunksize: ReaderChunkSize = 1000,
             ) -> LoadInfo:
                 return run_convert(
                     input_path=input_path,
@@ -255,6 +293,10 @@ class OpenHound:
                     lookup_file=lookup_file,
                     progress=progress,
                     method=Method.write,
+                    file_type=file_type,
+                    glob=glob,
+                    table_format=table_format,
+                    chunksize=chunksize,
                 )
 
             logger.debug(f"Registering convert command for {self.name}")
@@ -297,14 +339,28 @@ class OpenHound:
                 progress: Progress = typer.Option(
                     Progress.tqdm, help="Select progress tracker option"
                 ),
+                file_type: ReaderFileType = None,
+                glob: ReaderGlob = None,
+                table_format: ReaderTableFormat = None,
+                chunksize: ReaderChunkSize = 1000,
             ) -> LoadInfo:
-                preprocessor = PreProcessor(
-                    name=self.name,
-                    input_path=input_path,
-                    output_file=output_file,
-                    progress=progress,
-                    transformer=transformer,
-                )
+                try:
+                    preprocessor = PreProcessor(
+                        name=self.name,
+                        input_path=input_path,
+                        output_file=output_file,
+                        progress=progress,
+                        transformer=transformer,
+                        file_type=file_type,
+                        glob=glob,
+                        table_format=table_format,
+                        chunksize=chunksize,
+                    )
+                except ValidationError as error:
+                    raise typer.BadParameter(
+                        str(error),
+                        param_hint="--file-type / --glob / --table-format / --chunksize",
+                    ) from error
 
                 resource_list = func(PreProcContext(pipeline=preprocessor))
                 return preprocessor.run(resources=resource_list)
@@ -393,7 +449,7 @@ class OpenHound:
             description (str, optional): Description of the resource
         """
 
-        def decorator(func: BaseAsset):
+        def decorator(func: type[BaseAsset]):
             self.assets.append(func)
             if node:
                 self.nodes.append(node)
