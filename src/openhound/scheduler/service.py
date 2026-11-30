@@ -56,14 +56,15 @@ class Service:
 
         # Direct callers can omit the mode to use the configured default.
         cloud_collection = is_managed() if managed is None else managed
-        self.mode_name = (
-            "Cloud Collection" if cloud_collection else "Standard Collection"
-        )
         self.status = status if cloud_collection else None
         self.worker = CollectionWorker(collector_name, self.status)
 
         self.jobs: StandardJobs | ManagedJobs
-        if cloud_collection:
+        if not cloud_collection:
+            self.mode_name = "Standard Collection"
+            self.jobs = StandardJobs(self.client, self.worker, log_base_path)
+        else:
+            self.mode_name = "Cloud Collection"
             self.jobs = ManagedJobs(
                 self.client,
                 self.worker,
@@ -72,8 +73,6 @@ class Service:
                 secrets_manager=secrets_manager,
                 managed_job_runner=managed_job_runner,
             )
-        else:
-            self.jobs = StandardJobs(self.client, self.worker, log_base_path)
 
     @property
     def _stopping(self) -> bool:
