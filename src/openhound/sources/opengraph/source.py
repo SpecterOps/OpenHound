@@ -6,9 +6,9 @@ import dlt
 from dlt.common.libs.pyarrow import is_arrow_item
 
 from openhound.core.asset import BaseAsset
+from openhound.core.configuration import FileFormat, ReaderSettings, TableFormat
 from openhound.core.lookup import LookupManager
-from openhound.core.storage import FileFormat, TableFormat
-from openhound.sources.resource_files.source import ReaderSettings, resource_files
+from openhound.sources.resource_files.source import resource_files
 
 from .entries import GraphContent
 
