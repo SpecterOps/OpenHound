@@ -10,15 +10,14 @@ from dlt.extract.source import DltSource
 from dlt.pipeline.pipeline import Pipeline
 
 from openhound.core.asset import BaseAsset
+from openhound.core.configuration import FileFormat, ReaderSettings, TableFormat
 from openhound.core.logging import logger_override
 from openhound.core.lookup import LookupManager
 from openhound.core.pipeline import BasePipeline
 from openhound.core.progress import Progress
-from openhound.core.storage import FileFormat, TableFormat
 from openhound.destinations.bloodhound_enterprise.destination import ingest
 from openhound.destinations.opengraph.destination import opengraph_file
 from openhound.sources.opengraph.source import GraphResource, opengraph
-from openhound.sources.resource_files.source import ReaderSettings
 
 logger = logging.getLogger(__name__)
 
@@ -40,15 +39,15 @@ class Converter(BasePipeline):
         source_kind: str | None = None,
         progress: Progress = Progress.tqdm,
         method: Method = Method.write,
-        file_format: FileFormat | None = None,
+        file_format: FileFormat | str | None = None,
         glob: str | None = None,
-        table_format: TableFormat | None = None,
-        chunksize: int = 1000,
+        table_format: TableFormat | str | None = None,
+        chunksize: int | None = None,
     ):
-        self.reader = ReaderSettings(
+        self.reader = ReaderSettings.from_configuration(
             file_format=file_format,
-            glob=glob,
             table_format=table_format,
+            glob=glob,
             chunksize=chunksize,
         )
         self.name = name
