@@ -613,7 +613,9 @@ def logging_scheduler(configured_logger, monkeypatch):
     from openhound.scheduler.service import Service
 
     monkeypatch.setattr(openhound_logging, "logger_override", configured_logger)
-    scheduler = Service("https://bhe.example.test", "token", "id", "aws", managed=True)
+    scheduler = Service(
+        "https://bhe.example.test", "token", "id", "aws", cloud_collection=True
+    )
     monkeypatch.setattr(scheduler.client, "start_collector_job", lambda job_id: None)
     monkeypatch.setattr(
         scheduler.client, "end_managed_job", lambda *args, **kwargs: None

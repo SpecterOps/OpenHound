@@ -135,9 +135,9 @@ class BloodHoundEnterprise(BloodHound):
         return JobsCurrent.model_validate(response.json())
 
     def available_collector_jobs(self, job_key: str) -> CollectorJobsAvailable:
-        """Return the next job from BHE's managed collector queue.
+        """Return the next job from BHE's Cloud Collection queue.
 
-        This endpoint is used only by managed OpenHound deployments and is not
+        This endpoint is used only by Cloud Collection deployments and is not
         part of the standard open-source/self-hosted collector workflow.
         """
         encoded_job_key = quote(f"eq:{job_key}", safe="")
@@ -146,7 +146,7 @@ class BloodHoundEnterprise(BloodHound):
             f"{encoded_job_key}&sort_by=-priority&sort_by=created_at"
         )
         logger.debug(
-            "Polling managed collector job queue.",
+            "Polling Cloud Collection job queue.",
             extra={"endpoint": path, "job_key": job_key},
         )
         try:
@@ -160,19 +160,19 @@ class BloodHoundEnterprise(BloodHound):
             )
         except (BloodHoundHTTPError, requests.RequestException) as error:
             logger.error(
-                "Managed collector job queue request failed.",
+                "Cloud Collection job queue request failed.",
                 extra={"endpoint": path, "job_key": job_key},
             )
             raise _safe_managed_request_error(error) from None
         try:
             return CollectorJobsAvailable.model_validate(response.json())
         except (ValueError, TypeError, KeyError):
-            raise RuntimeError("Invalid managed collector queue response") from None
+            raise RuntimeError("Invalid Cloud Collection queue response") from None
 
     def claim_managed_job(self, job_id: str) -> CollectorJob:
-        """Claim job from BHE's managed collector job queue.
+        """Claim job from BHE's Cloud Collection job queue.
 
-        This is used only by managed OpenHound deployments and is not
+        This is used only by Cloud Collection deployments and is not
         part of the standard open-source/self-hosted collector workflow.
         """
         path = f"/api/v2/collie-job-queue/{job_id}/claim"
@@ -183,7 +183,7 @@ class BloodHoundEnterprise(BloodHound):
                 "attempt": attempt,
                 "max_attempts": MANAGED_JOB_CLAIM_MAX_ATTEMPTS,
             }
-            logger.debug("Sending managed collector claim request.", extra=context)
+            logger.debug("Sending Cloud Collection claim request.", extra=context)
             try:
                 response = self.request(
                     method="POST",
@@ -198,7 +198,7 @@ class BloodHoundEnterprise(BloodHound):
                     error, (requests.ConnectionError, requests.Timeout)
                 )
                 logger.debug(
-                    "Managed collector claim request failed.",
+                    "Cloud Collection claim request failed.",
                     extra={
                         **context,
                         "retryable": retryable,
@@ -212,9 +212,9 @@ class BloodHoundEnterprise(BloodHound):
             try:
                 return CollectorJob.model_validate(response.json()["data"]["job"])
             except (ValueError, TypeError, KeyError):
-                raise RuntimeError("Invalid managed collector claim response") from None
+                raise RuntimeError("Invalid Cloud Collection claim response") from None
 
-        raise AssertionError("Managed collector claim retry loop exited unexpectedly.")
+        raise AssertionError("Cloud Collection claim retry loop exited unexpectedly.")
 
     def start_job(self, job_id: int) -> JobStart:
         path = "/api/v2/jobs/start"
@@ -230,7 +230,7 @@ class BloodHoundEnterprise(BloodHound):
         return JobsEnd.model_validate(response.json())
 
     def start_collector_job(self, job_id: str) -> None:
-        """Move a claimed managed collector job to running."""
+        """Move a claimed Cloud Collection job to running."""
         self.request(
             method="POST",
             path=f"/api/v2/collie-job-queue/{job_id}/start",
@@ -241,7 +241,7 @@ class BloodHoundEnterprise(BloodHound):
         )
 
     def heartbeat_collector_job(self, job_id: str) -> None:
-        """Renew the claim for a running managed collector job."""
+        """Renew the claim for a running Cloud Collection job."""
         self.request(
             method="POST",
             path=f"/api/v2/collie-job-queue/{job_id}/heartbeat",
@@ -258,7 +258,7 @@ class BloodHoundEnterprise(BloodHound):
         failure_message: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        """End a claimed managed collector job."""
+        """End a claimed Cloud Collection job."""
         path = f"/api/v2/collie-job-queue/{job_id}/end"
         payload: dict[str, Any] = {"outcome": outcome.value}
         if failure_message is not None:
@@ -274,14 +274,14 @@ class BloodHoundEnterprise(BloodHound):
                 "max_attempts": MANAGED_JOB_END_MAX_ATTEMPTS,
             }
             logger.info(
-                "Attempting to end managed collector job %s (%s/%s).",
+                "Attempting to end Cloud Collection job %s (%s/%s).",
                 job_id,
                 attempt,
                 MANAGED_JOB_END_MAX_ATTEMPTS,
                 extra=log_context,
             )
             logger.debug(
-                "Sending managed collector end-job request.",
+                "Sending Cloud Collection end-job request.",
                 extra={
                     **log_context,
                     "endpoint": path,
@@ -303,7 +303,7 @@ class BloodHoundEnterprise(BloodHound):
             except Exception as error:  # noqa: BLE001 - redact provider errors
                 if isinstance(error, BloodHoundHTTPError) and error.code == 404:
                     logger.info(
-                        "Managed collector job is no longer actionable; discarding local state.",
+                        "Cloud Collection job is no longer actionable; discarding local state.",
                         extra=log_context,
                     )
                     return
@@ -312,12 +312,12 @@ class BloodHoundEnterprise(BloodHound):
                     (requests.ConnectionError, requests.Timeout),
                 )
                 logger.info(
-                    "Managed collector job %s end attempt failed.",
+                    "Cloud Collection job %s end attempt failed.",
                     job_id,
                     extra={**log_context, "retryable": retryable},
                 )
                 logger.debug(
-                    "Managed collector job end request failed.",
+                    "Cloud Collection job end request failed.",
                     extra={
                         **log_context,
                         "retryable": retryable,
@@ -329,7 +329,7 @@ class BloodHoundEnterprise(BloodHound):
                     raise _safe_managed_request_error(error) from None
 
                 logger.debug(
-                    "Retrying managed collector job end request in %s seconds.",
+                    "Retrying Cloud Collection job end request in %s seconds.",
                     MANAGED_JOB_END_RETRY_DELAY_SECONDS,
                     extra={
                         **log_context,
@@ -339,7 +339,7 @@ class BloodHoundEnterprise(BloodHound):
                 time.sleep(MANAGED_JOB_END_RETRY_DELAY_SECONDS)
             else:
                 logger.info(
-                    "Managed collector job %s ended successfully.",
+                    "Cloud Collection job %s ended successfully.",
                     job_id,
                     extra=log_context,
                 )

@@ -43,14 +43,14 @@ from openhound.core.clients.models.jobs import (
     ManagementOperationType,
 )
 from openhound.core.models.graph import Graph
-from openhound.scheduler import managed_jobs, standard_jobs
+from openhound.scheduler import cloud_jobs, standard_jobs
 from openhound.scheduler import service as scheduler_service
 from openhound.scheduler import worker as scheduler_worker
-from openhound.scheduler.configuration import ManagedConfigurationError
-from openhound.scheduler.managed_jobs import (
+from openhound.scheduler.cloud_jobs import (
     ManagedJobProcessingError,
     ManagedRuntimeUnavailableError,
 )
+from openhound.scheduler.configuration import ManagedConfigurationError
 from openhound.scheduler.service import Service
 from openhound.scheduler.status import SchedulerStatus
 from openhound.scheduler.worker import (
@@ -406,7 +406,7 @@ def make_service(mock_bloodhound_api, monkeypatch, request):
             token_key="test-key",
             token_id="test-id",
             collector_name="openhound-faker",
-            managed=managed,
+            cloud_collection=managed,
             status=status,
         )
         if status is not None:
@@ -763,9 +763,9 @@ def test_end_managed_job_retries_transient_errors(
         for record in caplog.records
         if record.getMessage().startswith(
             (
-                "Attempting to end managed collector job",
-                "Managed collector job collector-job-123 end attempt failed",
-                "Managed collector job collector-job-123 ended successfully",
+                "Attempting to end Cloud Collection job",
+                "Cloud Collection job collector-job-123 end attempt failed",
+                "Cloud Collection job collector-job-123 ended successfully",
             )
         )
     ] == [logging.INFO, logging.INFO, logging.INFO, logging.INFO]
@@ -996,13 +996,13 @@ def test_managed_queue_clients_reject_invalid_associations(
 
     if operation == "available":
         with pytest.raises(
-            RuntimeError, match="^Invalid managed collector queue response$"
+            RuntimeError, match="^Invalid Cloud Collection queue response$"
         ):
             mock_service.client.available_collector_jobs("openhound-faker")
         assert len(state.collector_job_queue_requests) == 1
     else:
         with pytest.raises(
-            RuntimeError, match="^Invalid managed collector claim response$"
+            RuntimeError, match="^Invalid Cloud Collection claim response$"
         ):
             mock_service.client.claim_managed_job(job["id"])
         assert len(state.collector_job_claim_requests) == 1
@@ -1028,7 +1028,7 @@ def test_queue_http_error_is_logged_and_re_raised(
         for record in caplog.records
         if record.name == "openhound.core.clients.bloodhound_enterprise"
         and record.levelno == logging.ERROR
-        and record.getMessage() == "Managed collector job queue request failed."
+        and record.getMessage() == "Cloud Collection job queue request failed."
     ]
     assert len(queue_errors) == 1
 
@@ -2284,7 +2284,7 @@ def test_aws_preparation_keeps_safe_runtime_diagnostics(
         aws_managed_service._poll()
 
     record = next(
-        r for r in caplog.records if "Cannot prepare managed job" in r.getMessage()
+        r for r in caplog.records if "Cannot prepare Cloud Collection job" in r.getMessage()
     )
     assert record.levelno == logging.ERROR
     assert "OpenHound runtime secret retrieval failed" in record.getMessage()
@@ -2833,7 +2833,7 @@ def test_secret_retrieval_failure_keeps_safe_diagnostics_and_reports_safe_summar
     assert managed_service.handoffs == []
     assert "Reporting this job failed" in caplog.text
     failure_log = next(
-        r for r in caplog.records if "Cannot prepare managed job" in r.getMessage()
+        r for r in caplog.records if "Cannot prepare Cloud Collection job" in r.getMessage()
     )
     assert failure_log.secret_id == state.collector_job_claim_response["secret_key_id"]
     if isinstance(error, ClientError):
@@ -3010,7 +3010,7 @@ def test_managed_runtime_dependency_fails_before_claim_or_legacy_work(
 ):
     managed_service.jobs.managed_job_runner = None
     with pytest.raises(
-        ManagedRuntimeUnavailableError, match="Managed collection runtime is required"
+        ManagedRuntimeUnavailableError, match="Cloud Collection runtime is required"
     ):
         managed_service.jobs._poll_managed_jobs()
     state = mock_bloodhound_api.app.state
@@ -3024,7 +3024,7 @@ def test_managed_runtime_dependency_fails_before_claim_or_legacy_work(
 def test_mode_config_routes_scheduler_to_managed_dependency(make_service, monkeypatch):
     monkeypatch.setenv("OPENHOUND__MANAGED", "true")
     service = make_service(managed=None)
-    assert isinstance(service.jobs, managed_jobs.ManagedJobs)
+    assert isinstance(service.jobs, cloud_jobs.CloudJobs)
     assert service.jobs.managed_job_runner == service.jobs._run_prepared_managed_job
 
 
@@ -3102,10 +3102,10 @@ def test_managed_scheduler_logs_failure_once_and_retries_reporting_next_poll(
     assert [
         r.getMessage() for r in caplog.records if "poll failed" in r.getMessage()
     ] == [
-        f"Managed scheduler poll failed; retrying next poll in {managed_service.interval} seconds."
+        f"Cloud Collection scheduler poll failed; retrying next poll in {managed_service.interval} seconds."
     ]
     assert not any(
-        r.getMessage() == "Managed collector job processing failed."
+        r.getMessage() == "Cloud Collection job processing failed."
         for r in caplog.records
     )
     assert "raw-provider-secret" not in caplog.text
@@ -3319,7 +3319,7 @@ def test_managed_scheduler_stops_reconciliation_at_drain_deadline(
     service.status.draining = True
     clock = SimpleNamespace(monotonic=lambda: now, sleep=wait)
     monkeypatch.setattr(scheduler_service, "time", clock)
-    monkeypatch.setattr(managed_jobs, "time", clock)
+    monkeypatch.setattr(cloud_jobs, "time", clock)
     monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
     monkeypatch.setattr(service.worker, "close", lambda: shutdowns.append(now))
 
@@ -3467,7 +3467,7 @@ def test_unusable_claim_response_blocks_credentials_and_retains_id(
     assert managed_service.jobs._pending_managed_claim == job_id
     assert managed_service.secret_requests == managed_service.handoffs == []
     assert state.collector_job_end_requests == []
-    assert "Managed claim response does not confirm a usable claim." in caplog.text
+    assert "Cloud Collection claim response does not confirm a usable claim." in caplog.text
     assert "Credential validation failed" not in caplog.text
     assert all(
         "private-secret-reference" not in repr(r.__dict__) for r in caplog.records
@@ -3483,7 +3483,7 @@ def test_lease_expiring_during_secret_retrieval_blocks_handoff(
     )
     clock = iter([expires_at - timedelta(seconds=1), expires_at + timedelta(seconds=1)])
     monkeypatch.setattr(
-        managed_jobs, "datetime", SimpleNamespace(now=lambda timezone: next(clock))
+        cloud_jobs, "datetime", SimpleNamespace(now=lambda timezone: next(clock))
     )
     with pytest.raises(ManagedJobProcessingError):
         managed_service.jobs._poll_managed_jobs()
@@ -3555,7 +3555,7 @@ def test_managed_scheduler_skips_legacy_calls_without_collection_runtime(
     assert state.job_started is False
     assert service.handoffs == []
     assert (
-        "Managed collection runtime is unavailable; retrying next poll." in caplog.text
+        "Cloud Collection runtime is unavailable; retrying next poll." in caplog.text
     )
 
 
@@ -3764,11 +3764,11 @@ def test_managed_configuration_failure_is_logged_and_reported_with_the_same_reas
         if record.name == "openhound.scheduler.service"
         and record.levelno == logging.ERROR
         and record.getMessage().startswith(
-            "Managed job collector-job-123 configuration"
+            "Cloud Collection job collector-job-123 configuration"
         )
     ]
     assert record.getMessage() == (
-        f"Managed job collector-job-123 configuration is invalid: {message}"
+        f"Cloud Collection job collector-job-123 configuration is invalid: {message}"
     )
     assert record.job_id == "collector-job-123"
     assert record.collector_extension == worker.collector_name
@@ -3798,13 +3798,13 @@ class FakeClock:
 
     def install(self, monkeypatch):
         monkeypatch.setattr(scheduler_service, "time", self)
-        monkeypatch.setattr(managed_jobs, "time", self)
+        monkeypatch.setattr(cloud_jobs, "time", self)
 
 
 @pytest.fixture
 def enabled_managed_heartbeats(monkeypatch):
     """Keep the deferred heartbeat implementation covered until BHE supports it."""
-    monkeypatch.setattr(managed_jobs, "_MANAGED_HEARTBEATS_DISABLED", False)
+    monkeypatch.setattr(cloud_jobs, "_MANAGED_HEARTBEATS_DISABLED", False)
 
 
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
@@ -3832,7 +3832,7 @@ def test_managed_job_uses_shared_poll_loop_without_polling_for_new_jobs(
     )
 
     def fail_unmanaged_checkin(self):
-        pytest.fail("managed jobs must use the heartbeat endpoint")
+        pytest.fail("Cloud Collection jobs must use the heartbeat endpoint")
 
     monkeypatch.setattr(
         service.client.__class__,
@@ -3914,8 +3914,8 @@ def test_managed_start_failure_does_not_launch_worker(
 @pytest.mark.parametrize(
     ("job_id", "managed", "message"),
     [
-        (123, True, "Managed job IDs must be strings"),
-        ("collector-job-123", False, "Unmanaged job IDs must be integers"),
+        (123, True, "Cloud Collection job IDs must be strings"),
+        ("collector-job-123", False, "Standard Collection job IDs must be integers"),
     ],
 )
 def test_job_handler_rejects_invalid_id_type_before_start(

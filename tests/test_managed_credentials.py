@@ -114,7 +114,7 @@ def test_collection_sdk_failures_keep_safe_diagnostics(caplog, wrapped, sdk_erro
             raise
 
     record = next(
-        r for r in caplog.records if "Managed collection failed" in r.getMessage()
+        r for r in caplog.records if "Cloud Collection failed" in r.getMessage()
     )
     assert record.levelno == logging.ERROR
     assert record.sdk_exception_type == type(failure).__name__
@@ -130,7 +130,7 @@ def test_collection_sdk_failures_keep_safe_diagnostics(caplog, wrapped, sdk_erro
         assert value not in caplog.text
         assert all(value not in repr(r.__dict__) for r in caplog.records)
         assert value not in "".join(traceback.format_exception(error.value))
-    assert str(error.value) == "Managed collection failed; check worker logs"
+    assert str(error.value) == "Cloud Collection failed; check worker logs"
 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["success", "failure"])

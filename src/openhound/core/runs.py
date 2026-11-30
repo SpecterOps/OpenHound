@@ -94,7 +94,7 @@ class SavedRun:
 
     @property
     def graph(self) -> Path:
-        """Graph files staged for managed jobs."""
+        """Graph files staged for Cloud Collection jobs."""
         return self.directory / "graph"
 
     @contextmanager

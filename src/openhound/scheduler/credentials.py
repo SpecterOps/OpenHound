@@ -1,7 +1,7 @@
-"""Resolve managed job credentials for worker configuration and environment."""
+"""Resolve Cloud Collection job credentials for worker configuration and environment."""
 
 # TODO: Separate credential delivery from DLT isolation and collection logging
-# when refactoring the managed worker setup contract.
+# when refactoring the Cloud Collection worker setup contract.
 
 import logging
 import os
@@ -55,7 +55,7 @@ _TEMPORARY_ENVIRONMENT_BINDINGS: dict[str, tuple[str, str, JobEnvironment]] = {
 
 
 class CredentialPreparationError(ManagedConfigurationError):
-    """A managed credential preparation failure with safe diagnostics."""
+    """A Cloud Collection credential preparation failure with safe diagnostics."""
 
     def __init__(
         self,
@@ -75,7 +75,7 @@ def prepare_job_credentials(
     reference = job.secret_key_id
     if not isinstance(reference, str) or not reference.strip():
         raise CredentialPreparationError(
-            "Managed job requires a valid secret_key_id reference"
+            "Cloud Collection job requires a valid secret_key_id reference"
         )
     binding = _TEMPORARY_ENVIRONMENT_BINDINGS.get(job.job_key)
     uses_environment_credentials = (
@@ -87,7 +87,7 @@ def prepare_job_credentials(
         credentials = load_secret(reference)
     except SecretRetrievalError as error:
         message, context = error.safe_diagnostics or (
-            f"Managed credential retrieval failed ({type(error).__name__})",
+            f"Cloud Collection credential retrieval failed ({type(error).__name__})",
             {},
         )
         raise CredentialPreparationError(
@@ -113,7 +113,7 @@ def prepare_job_credentials(
         or not credentials.strip()
     ):
         raise CredentialPreparationError(
-            "Managed credentials require a non-empty identifier and text secret payload"
+            "Cloud Collection credentials require a non-empty identifier and text secret payload"
         )
     identifier_name, secret_name, defaults = binding
     return {}, {
@@ -195,7 +195,7 @@ def _log_collection_failure(error: Exception) -> None:
             assert diagnostics is not None
             message, context = diagnostics
             logger.error(
-                "Managed collection failed (%s): %s\n"
+                "Cloud Collection failed (%s): %s\n"
                 "Traceback (most recent call last):\n%s",
                 type(error).__name__,
                 message,
@@ -206,7 +206,7 @@ def _log_collection_failure(error: Exception) -> None:
         cause = (
             getattr(cause, "exception", None) or cause.__cause__ or cause.__context__
         )
-    logger.exception("Managed collection failed")
+    logger.exception("Cloud Collection failed")
 
 
 @contextmanager
@@ -227,7 +227,7 @@ def managed_collection_configuration(
             except Exception as error:  # noqa: BLE001 - sanitize collector/SDK failures
                 _log_collection_failure(error)
                 raise ManagedConfigurationError(
-                    "Managed collection failed; check worker logs"
+                    "Cloud Collection failed; check worker logs"
                 ) from None
     finally:
         providers.providers = previous

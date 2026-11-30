@@ -1,8 +1,8 @@
 """Run both BHE collection modes on one scheduler loop and worker.
 
 ``src/scheduler.py`` selects the mode and loads its credentials. Standard
-Collection is the default and uses BHE client jobs. Managed mode runs Cloud
-Collection, a SpecterOps-hosted beta for enrolled BloodHound Enterprise customers
+Collection is the default and uses BHE client jobs. Cloud Collection is a
+SpecterOps-hosted private beta for enrolled BloodHound Enterprise customers
 that uses the BHE collector job queue.
 """
 
@@ -12,11 +12,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from openhound.config import is_managed
+from openhound.config import is_cloud_collection
 from openhound.core.clients.aws_secrets_manager import AWSSecretsManager
 from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound_enterprise import BloodHoundEnterprise
-from openhound.scheduler.managed_jobs import ManagedJobs, PreparedManagedJob
+from openhound.scheduler.cloud_jobs import CloudJobs, PreparedManagedJob
 from openhound.scheduler.standard_jobs import StandardJobs
 from openhound.scheduler.status import SchedulerStatus
 from openhound.scheduler.worker import CollectionWorker
@@ -39,7 +39,7 @@ class Service:
         interval: int = POLL_INTERVAL,
         credential_refresh: Callable[[], BHECredentials] | None = None,
         *,
-        managed: bool | None = None,
+        cloud_collection: bool | None = None,
         secrets_manager: AWSSecretsManager | None = None,
         managed_job_runner: Callable[[PreparedManagedJob], None] | None = None,
         status: SchedulerStatus | None = None,
@@ -55,17 +55,18 @@ class Service:
         )
 
         # Direct callers can omit the mode to use the configured default.
-        cloud_collection = is_managed() if managed is None else managed
+        if cloud_collection is None:
+            cloud_collection = is_cloud_collection()
         self.status = status if cloud_collection else None
         self.worker = CollectionWorker(collector_name, self.status)
 
-        self.jobs: StandardJobs | ManagedJobs
+        self.jobs: StandardJobs | CloudJobs
         if not cloud_collection:
             self.mode_name = "Standard Collection"
             self.jobs = StandardJobs(self.client, self.worker, log_base_path)
         else:
             self.mode_name = "Cloud Collection"
-            self.jobs = ManagedJobs(
+            self.jobs = CloudJobs(
                 self.client,
                 self.worker,
                 stopping=lambda: self._stopping,
