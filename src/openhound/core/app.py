@@ -48,22 +48,28 @@ DEFAULT_LOOKUP_FILE = Path("lookup.duckdb")
 
 ReaderFileFormat = Annotated[
     FileFormat | None,
-    typer.Option(help="Raw file format for manual reading (requires --glob)"),
+    typer.Option(
+        help="Raw file format (defaults to [openhound] configuration, then JSONL)"
+    ),
 ]
 ReaderGlob = Annotated[
     str | None,
     typer.Option(
-        help="Glob relative to each resource directory (default: **/*.jsonl.gz); uses JSONL unless --file-format is set"
+        help="Glob relative to each resource directory (defaults to the configured value or the selected file format's pattern)"
     ),
 ]
 ReaderTableFormat = Annotated[
     TableFormat | None,
     typer.Option(
-        help="Read table snapshots through DLT's dataset reader instead of JSONL files; cannot be combined with manual file options"
+        help="Read table snapshots through DLT's dataset reader, cannot be combined with --glob"
     ),
 ]
 ReaderChunkSize = Annotated[
-    int, typer.Option(min=1, help="Maximum number of input rows per reader batch")
+    int | None,
+    typer.Option(
+        min=1,
+        help="Maximum input rows per reader batch (defaults to configuration, then 1000)",
+    ),
 ]
 
 
@@ -145,9 +151,9 @@ class OpenHound:
                     ),
                 ] = Contract.discard_row,
                 file_format: Annotated[
-                    FileFormat,
+                    FileFormat | None,
                     typer.Option(help="Raw collection file format"),
-                ] = FileFormat.JSONL,
+                ] = None,
                 table_format: Annotated[
                     TableFormat | None,
                     typer.Option(
@@ -212,7 +218,7 @@ class OpenHound:
                 file_format: FileFormat | None = None,
                 glob: str | None = None,
                 table_format: TableFormat | None = None,
-                chunksize: int = 1000,
+                chunksize: int | None = None,
             ) -> LoadInfo:
                 lookup_session = None
                 if lookup:
@@ -285,7 +291,7 @@ class OpenHound:
                 file_format: ReaderFileFormat = None,
                 glob: ReaderGlob = None,
                 table_format: ReaderTableFormat = None,
-                chunksize: ReaderChunkSize = 1000,
+                chunksize: ReaderChunkSize = None,
             ) -> LoadInfo:
                 return run_convert(
                     input_path=input_path,
@@ -342,7 +348,7 @@ class OpenHound:
                 file_format: ReaderFileFormat = None,
                 glob: ReaderGlob = None,
                 table_format: ReaderTableFormat = None,
-                chunksize: ReaderChunkSize = 1000,
+                chunksize: ReaderChunkSize = None,
             ) -> LoadInfo:
                 try:
                     preprocessor = PreProcessor(
