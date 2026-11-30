@@ -271,7 +271,6 @@ def _kill_group(pgid: int) -> bool:
         except ProcessLookupError:
             pass
         except PermissionError:
-            # macOS can return EPERM for a group containing only zombies.
             if _group_has_live_processes(pgid):
                 raise
         else:
