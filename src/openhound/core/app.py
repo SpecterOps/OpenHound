@@ -46,20 +46,20 @@ InputPath = Annotated[
 
 DEFAULT_LOOKUP_FILE = Path("lookup.duckdb")
 
-ReaderFileType = Annotated[
+ReaderFileFormat = Annotated[
     FileFormat | None,
-    typer.Option(help="Raw file type for manual reading (requires --glob)"),
+    typer.Option(help="Raw file format for manual reading (requires --glob)"),
 ]
 ReaderGlob = Annotated[
     str | None,
     typer.Option(
-        help="Glob relative to each resource directory; uses JSONL unless --file-type is set"
+        help="Glob relative to each resource directory (default: **/*.jsonl.gz); uses JSONL unless --file-format is set"
     ),
 ]
 ReaderTableFormat = Annotated[
     TableFormat | None,
     typer.Option(
-        help="Table format for dataset reading; cannot be combined with manual file options"
+        help="Read table snapshots through DLT's dataset reader instead of JSONL files; cannot be combined with manual file options"
     ),
 ]
 ReaderChunkSize = Annotated[
@@ -209,7 +209,7 @@ class OpenHound:
                 lookup_file: Path = DEFAULT_LOOKUP_FILE,
                 progress: Progress = Progress.tqdm,
                 method: Method = Method.write,
-                file_type: FileFormat | None = None,
+                file_format: FileFormat | None = None,
                 glob: str | None = None,
                 table_format: TableFormat | None = None,
                 chunksize: int = 1000,
@@ -231,7 +231,7 @@ class OpenHound:
                         lookup=lookup_session,
                         progress=progress,
                         method=method,
-                        file_type=file_type,
+                        file_format=file_format,
                         glob=glob,
                         table_format=table_format,
                         chunksize=chunksize,
@@ -239,7 +239,7 @@ class OpenHound:
                 except ValidationError as error:
                     raise typer.BadParameter(
                         str(error),
-                        param_hint="--file-type / --glob / --table-format / --chunksize",
+                        param_hint="--file-format / --glob / --table-format / --chunksize",
                     ) from error
 
                 source_method, extra_context = func(
@@ -282,7 +282,7 @@ class OpenHound:
                         help="DuckDB lookup file path",
                     ),
                 ] = DEFAULT_LOOKUP_FILE,
-                file_type: ReaderFileType = None,
+                file_format: ReaderFileFormat = None,
                 glob: ReaderGlob = None,
                 table_format: ReaderTableFormat = None,
                 chunksize: ReaderChunkSize = 1000,
@@ -293,7 +293,7 @@ class OpenHound:
                     lookup_file=lookup_file,
                     progress=progress,
                     method=Method.write,
-                    file_type=file_type,
+                    file_format=file_format,
                     glob=glob,
                     table_format=table_format,
                     chunksize=chunksize,
@@ -339,7 +339,7 @@ class OpenHound:
                 progress: Progress = typer.Option(
                     Progress.tqdm, help="Select progress tracker option"
                 ),
-                file_type: ReaderFileType = None,
+                file_format: ReaderFileFormat = None,
                 glob: ReaderGlob = None,
                 table_format: ReaderTableFormat = None,
                 chunksize: ReaderChunkSize = 1000,
@@ -351,7 +351,7 @@ class OpenHound:
                         output_file=output_file,
                         progress=progress,
                         transformer=transformer,
-                        file_type=file_type,
+                        file_format=file_format,
                         glob=glob,
                         table_format=table_format,
                         chunksize=chunksize,
@@ -359,7 +359,7 @@ class OpenHound:
                 except ValidationError as error:
                     raise typer.BadParameter(
                         str(error),
-                        param_hint="--file-type / --glob / --table-format / --chunksize",
+                        param_hint="--file-format / --glob / --table-format / --chunksize",
                     ) from error
 
                 resource_list = func(PreProcContext(pipeline=preprocessor))

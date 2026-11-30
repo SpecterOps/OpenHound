@@ -3,9 +3,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import dlt
-from dlt.common.json import json
 from dlt.common.libs.pyarrow import is_arrow_item
-from dlt.common.libs.pydantic import pydantic_to_table_schema_columns
 
 from openhound.core.asset import BaseAsset
 from openhound.core.lookup import LookupManager
@@ -33,11 +31,6 @@ def _generate_graph_content(
 ):
     """Convert one DLT page into bounded OpenGraph batches."""
     edge_parts = []
-    json_fields = {
-        name
-        for name, column in pydantic_to_table_schema_columns(model).items()
-        if column["data_type"] == "json"
-    }
 
     def serialize(content):
         if hasattr(content, "model_dump"):
@@ -45,12 +38,6 @@ def _generate_graph_content(
         return asdict(content)
 
     for resource in resources:
-        resource = {
-            name: json.loads(value)
-            if name in json_fields and isinstance(value, str)
-            else value
-            for name, value in resource.items()
-        }
         parsed_resource = model(**resource)
         if apply_context:
             apply_context(parsed_resource)
@@ -84,7 +71,7 @@ def opengraph(
     extras: dict | None = None,
     batch_size: int = 150,
     source_kind: str | None = None,
-    file_type: FileFormat | None = None,
+    file_format: FileFormat | None = None,
     glob: str | None = None,
     chunksize: int = READ_PAGE_SIZE,
     table_format: TableFormat | None = None,
@@ -92,7 +79,10 @@ def opengraph(
     if batch_size <= 0:
         raise ValueError("batch_size must be greater than zero")
     reader_settings = ReaderSettings(
-        file_type=file_type, glob=glob, chunksize=chunksize, table_format=table_format
+        file_format=file_format,
+        glob=glob,
+        chunksize=chunksize,
+        table_format=table_format,
     )
     if not graph_resources:
         return

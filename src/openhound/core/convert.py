@@ -40,13 +40,13 @@ class Converter(BasePipeline):
         source_kind: str | None = None,
         progress: Progress = Progress.tqdm,
         method: Method = Method.write,
-        file_type: FileFormat | None = None,
+        file_format: FileFormat | None = None,
         glob: str | None = None,
         table_format: TableFormat | None = None,
         chunksize: int = 1000,
     ):
         self.reader = ReaderSettings(
-            file_type=file_type,
+            file_format=file_format,
             glob=glob,
             table_format=table_format,
             chunksize=chunksize,

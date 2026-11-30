@@ -50,7 +50,7 @@ class PreProcessor(BasePipeline):
         output_file: Path,
         transformer: Callable[[duckdb.DuckDBPyConnection], None] | None = None,
         progress: Progress = Progress.tqdm,
-        file_type: FileFormat | None = None,
+        file_format: FileFormat | None = None,
         glob: str | None = None,
         table_format: TableFormat | None = None,
         chunksize: int = 1000,
@@ -66,7 +66,7 @@ class PreProcessor(BasePipeline):
             progress (Literal["tqdm", "log", "alive_progress"], optional): Progress backend. Log is preferred for production use and alive_progress for interactive use.
         """
         self.reader = ReaderSettings(
-            file_type=file_type,
+            file_format=file_format,
             glob=glob,
             table_format=table_format,
             chunksize=chunksize,
