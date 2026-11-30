@@ -26,25 +26,23 @@ from openhound.scheduler.worker import CollectionWorker, Result
 logger = logging.getLogger("openhound.scheduler.service")
 
 _MANAGED_JOB_DRAIN_TIMEOUT_SECONDS = 60
-HEARTBEAT_INTERVAL = (
-    300  # seconds; BHE expires managed jobs after 15 minutes without a heartbeat
-)
+HEARTBEAT_INTERVAL = 300  # seconds; BHE expires Cloud Collection jobs after 15 minutes without a heartbeat
 # TODO: Remove this constant and the guard in _send_managed_heartbeat once BHE
-# supports managed collector heartbeats. This is deliberately not configurable.
+# supports Cloud Collection heartbeats. This is deliberately not configurable.
 _MANAGED_HEARTBEATS_DISABLED = True
 
 
 class ManagedRuntimeUnavailableError(RuntimeError):
-    """Managed scheduling requires a configured collection runtime."""
+    """Cloud Collection scheduling requires a configured collection runtime."""
 
 
 class ManagedJobProcessingError(RuntimeError):
-    """A sanitized managed polling failure that can be retried next poll."""
+    """A sanitized Cloud Collection polling failure that can be retried next poll."""
 
 
 @dataclass(frozen=True)
 class PreparedManagedJob:
-    """Validated job and credentials for the managed collection runtime.
+    """Validated job and credentials for the Cloud Collection runtime.
 
     Keep credentials in the in-memory worker handoff; never persist or log them.
     """
@@ -54,7 +52,7 @@ class PreparedManagedJob:
     environment: JobEnvironment = field(default_factory=dict, repr=False)
 
 
-class ManagedJobs:
+class CloudJobs:
     """Own claim recovery, worker handoff, and delivery to BHE."""
 
     def __init__(
@@ -82,7 +80,7 @@ class ManagedJobs:
         self.next_heartbeat_at: float | None = None
 
     def on_start(self) -> None:
-        """Managed identities have no client metadata endpoint."""
+        """Cloud Collection identities have no client metadata endpoint."""
 
     @property
     def _has_pending_managed_job(self) -> bool:
@@ -109,12 +107,10 @@ class ManagedJobs:
         try:
             self._poll_managed_jobs()
         except ManagedRuntimeUnavailableError:
-            logger.error(
-                "Managed collection runtime is unavailable; retrying next poll."
-            )
+            logger.error("Cloud Collection runtime is unavailable; retrying next poll.")
         except ManagedJobProcessingError:
             logger.error(
-                "Managed scheduler poll failed; retrying next poll in %s seconds.",
+                "Cloud Collection scheduler poll failed; retrying next poll in %s seconds.",
                 interval,
             )
 
@@ -155,8 +151,8 @@ class ManagedJobs:
         return None
 
     def check_managed_collector_jobs(self) -> CollectorJob | None:
-        """Return the first available job from the managed collector queue."""
-        logger.info("Checking for new managed collector jobs in BloodHound Enterprise.")
+        """Return the first available job from the Cloud Collection queue."""
+        logger.info("Checking for new Cloud Collection jobs in BloodHound Enterprise.")
         collector_name = self.worker.collector_name
         available_jobs = self.client.available_collector_jobs(collector_name)
         for job in available_jobs.data.jobs:
@@ -178,7 +174,7 @@ class ManagedJobs:
     ) -> tuple[dict[str, Any], JobEnvironment]:
         """Retrieve and validate credentials, exposing only a safe failure message."""
         logger.debug(
-            "Retrieving managed collector credentials.",
+            "Retrieving Cloud Collection credentials.",
             extra={
                 "job_id": str(job.id),
                 "provider": "aws.secretsmanager",
@@ -215,13 +211,15 @@ class ManagedJobs:
             or lease_expires_at <= datetime.now(UTC)
         ):
             logger.error(
-                "Managed claim response does not confirm a usable claim.",
+                "Cloud Collection claim response does not confirm a usable claim.",
                 extra={"job_id": job_id},
             )
-            raise ManagedJobProcessingError("Managed claim could not be reconciled")
+            raise ManagedJobProcessingError(
+                "Cloud Collection claim could not be reconciled"
+            )
 
     def _claim_and_validate_managed_job(self, job_id: str) -> PreparedManagedJob | None:
-        """Claim a managed job and validate its credentials."""
+        """Claim a Cloud Collection job and validate its credentials."""
         # A timeout can happen after BHE commits the claim. Keep the ID until we
         # reconcile it; discovery no longer lists jobs held by this collector.
         if self.status is not None and self.status.reserve(job_id, "claiming") is None:
@@ -237,7 +235,7 @@ class ManagedJobs:
                     self.status.release(job_id)
             if error.code == 409:
                 logger.debug(
-                    "Managed collector claim conflict.",
+                    "Cloud Collection claim conflict.",
                     extra={"job_id": job_id},
                 )
                 return None
@@ -252,7 +250,7 @@ class ManagedJobs:
             credentials, environment = self._load_managed_credentials(job)
         except CredentialPreparationError as error:
             logger.error(
-                "Cannot prepare managed job %s: %s. Reporting this job failed.",
+                "Cannot prepare Cloud Collection job %s: %s. Reporting this job failed.",
                 job_id,
                 str(error).rstrip("."),
                 extra={
@@ -289,7 +287,7 @@ class ManagedJobs:
         # A request may have committed before its response was lost. BHE owns
         # the job's outcome and lease-expiry recovery for any remaining claim.
         logger.warning(
-            "Managed job %s was unresolved at the shutdown deadline; "
+            "Cloud Collection job %s was unresolved at the shutdown deadline; "
             "BHE state is unconfirmed.",
             job_id,
             extra={"job_id": job_id},
@@ -302,7 +300,7 @@ class ManagedJobs:
     def _require_managed_runtime(self) -> Callable[[PreparedManagedJob], None]:
         if self.managed_job_runner is None:
             raise ManagedRuntimeUnavailableError(
-                "Managed collection runtime is required for managed scheduling"
+                "Cloud Collection runtime is required for Cloud Collection scheduling"
             )
         return self.managed_job_runner
 
@@ -342,9 +340,9 @@ class ManagedJobs:
                     job_id = str(prepared.job.id)
                     if self._pending_managed_failure != job_id:
                         self.status.release(job_id)
-        except Exception:  # noqa: BLE001 - redact managed runtime errors
+        except Exception:  # noqa: BLE001 - redact Cloud Collection runtime errors
             raise ManagedJobProcessingError(
-                "Managed collector job processing failed"
+                "Cloud Collection job processing failed"
             ) from None
 
     def run_claimed_job(
@@ -355,7 +353,7 @@ class ManagedJobs:
         *,
         environment: JobEnvironment | None = None,
     ) -> None:
-        """Start a validated managed job and submit it to the collection worker."""
+        """Start a validated Cloud Collection job and submit it to the collection worker."""
         self.worker.ensure_idle()
         if isinstance(job_id, UUID):
             job_id = str(job_id)
@@ -363,7 +361,7 @@ class ManagedJobs:
             "Starting job %s with collector '%s'.", job_id, self.worker.collector_name
         )
         if not isinstance(job_id, str):
-            raise TypeError("Managed job IDs must be strings")
+            raise TypeError("Cloud Collection job IDs must be strings")
         attempt = None
         if self.status is not None:
             attempt = self.status.reserve(job_id, "starting")
@@ -378,7 +376,7 @@ class ManagedJobs:
                     self.status.release(job_id)
             raise
         self._clear_pending_managed_start()
-        logger.info("Managed collector job %s started successfully.", job_id)
+        logger.info("Cloud Collection job %s started successfully.", job_id)
         self.next_heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
         try:
             self.worker.start(
@@ -412,7 +410,7 @@ class ManagedJobs:
             self._handle_completed_job(job_id)
         except Exception:  # noqa: BLE001 - redact sensitive errors; retain work for retry
             logger.error(
-                "Error reporting completed managed job%s; retaining result for retry.",
+                "Error reporting completed Cloud Collection job%s; retaining result for retry.",
                 " during shutdown" if shutting_down else "",
             )
 
@@ -429,7 +427,7 @@ class ManagedJobs:
     def _deliver_result(self, job_id: str, result: Result) -> bool:
         """Attempt delivery and return whether this job can still be ended."""
         if result.job_id != job_id:
-            raise ValueError("Managed collection result does not match the running job")
+            raise ValueError("Cloud Collection result does not match the running job")
         if self._upload_failure is not None:
             return True
         if self.status is not None and result.uploaded_files < len(result.data_files):
@@ -481,7 +479,7 @@ class ManagedJobs:
                 self._abort_managed_job(job_id)
                 return
             logger.info(
-                "Managed collector job %s heartbeat request failed.",
+                "Cloud Collection job %s heartbeat request failed.",
                 job_id,
                 extra={
                     "job_id": job_id,
@@ -492,12 +490,12 @@ class ManagedJobs:
                 },
             )
         else:
-            logger.info("Managed collector job %s heartbeat succeeded.", job_id)
+            logger.info("Cloud Collection job %s heartbeat succeeded.", job_id)
 
     def _abort_managed_job(self, job_id: str) -> None:
         """Stop local work without reporting an outcome for a claim we no longer own."""
         logger.warning(
-            "Managed collector job %s claim lost; stopping collection.", job_id
+            "Cloud Collection job %s claim lost; stopping collection.", job_id
         )
         try:
             self.worker.abort()

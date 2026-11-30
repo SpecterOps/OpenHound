@@ -754,5 +754,5 @@ def _log_failure(
         extra["batch_number"] = batch_number
     message, context = error.safe_diagnostics or (str(error), error.context)
     extra.update(context)
-    # Managed credential callers report the cause at normal logging levels.
+    # Cloud Collection credential callers report the cause at normal logging levels.
     logger.debug("AWS %s failed: %s", operation, message, extra=extra)

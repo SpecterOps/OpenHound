@@ -65,7 +65,7 @@ before publication if dependency checks find conflicts.
 > always explicitly pass `-p bhe-collector` to Commute commands. Verify the product
 > and destination in the confirmation prompt before approving a deployment.
 
-For managed deployments, authorized operators should follow the internal
+For Cloud Collection deployments, authorized operators should follow the internal
 [Commute documentation](https://specterops.atlassian.net/wiki/spaces/BE/pages/356679809/Commute)
 and the infrastructure team's current collector release guidance for setup,
 target selection, promotion, deployment, and rollback procedures.

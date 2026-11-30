@@ -78,7 +78,7 @@ def _subprocess_collect(
 ) -> Result:
     """Run the DLT pipeline for the specified collector in a subprocess.
 
-    Loads the collector by name from Python entrypoints. Managed jobs stage
+    Loads the collector by name from Python entrypoints. Cloud Collection jobs stage
     OpenGraph files for delivery after collection completes.
     """
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -106,7 +106,7 @@ def _subprocess_collect(
             logger.exception("Collection worker failed")
             if managed:
                 raise ManagedConfigurationError(
-                    "Managed collection failed; check worker logs"
+                    "Cloud Collection failed; check worker logs"
                 ) from None
             raise
 
@@ -370,7 +370,7 @@ class CollectionWorker:
         except ManagedConfigurationError as error:
             message = str(error)
             logger.error(
-                "Managed job %s configuration is invalid: %s",
+                "Cloud Collection job %s configuration is invalid: %s",
                 self.job_running,
                 message,
                 extra={
