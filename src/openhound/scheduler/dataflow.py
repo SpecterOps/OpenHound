@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from importlib.metadata import version
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from openhound.core.app import OpenHound
 from openhound.core.convert import Method
 from openhound.core.progress import Progress
 from openhound.core.recovery import resume_pending_pipeline
-from openhound.core.runs import Phase, SavedRun
+from openhound.core.runs import Phase, RunWorkspace, SavedRun
 from openhound.destinations.opengraph.destination import opengraph_file
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ def extracted_resources(load_info: LoadInfo) -> list[str]:
 
 
 # TODO: Evaluate using hamilton instead of hardcoding the dataflow. Hamilton should allow easier management for dataflows.
-def collect(extension: OpenHound, run: SavedRun | None = None) -> list[str]:
+def collect(extension: OpenHound, run: RunWorkspace | None = None) -> list[str]:
     load_info = extension.collector(
         output_path=run.raw if run else Path("/tmp/openhound"),  # type: ignore
         resources=[],  # type: ignore
@@ -41,7 +42,7 @@ def collect(extension: OpenHound, run: SavedRun | None = None) -> list[str]:
 
 
 def preprocess(
-    extension: OpenHound, run: SavedRun | None = None, *, recovery: bool = False
+    extension: OpenHound, run: RunWorkspace | None = None, *, recovery: bool = False
 ) -> list[str]:
     output_file = Path("lookup.duckdb")
     if run:
@@ -60,7 +61,7 @@ def convert(
     extension: OpenHound,
     output_path: Path | None = None,
     *,
-    run: SavedRun | None = None,
+    run: RunWorkspace | None = None,
     recovery: bool = False,
 ) -> list[str]:
     options = {}
@@ -69,7 +70,9 @@ def convert(
     if run:
         options["lookup_file"] = (
             run.directory / "recovery" / "lookup.duckdb"
-            if recovery and "preprocess" not in run.manifest.results
+            if recovery
+            and isinstance(run, SavedRun)
+            and "preprocess" not in run.manifest.results
             else run.lookup
         )
     load_info = extension.converter(
@@ -86,25 +89,25 @@ def pipeline(
     output_path: Path | None = None,
     *,
     saved_run: SavedRun | None = None,
+    workspace: RunWorkspace | None = None,
     on_phase: Callable[[str], None] | None = None,
 ) -> dict[str, list[str]]:
     if saved_run is not None:
         return _saved_pipeline(extension, saved_run, output_path, on_phase=on_phase)
-    if on_phase is not None:
-        on_phase("collecting")
-    collect_result = collect(extension)
-
-    preprocessor_result = []
-    if extension.preprocessor is not None:
+    with workspace.configuration() if workspace is not None else nullcontext():
         if on_phase is not None:
-            on_phase("preprocessing")
-        preprocessor_result = preprocess(extension)
+            on_phase("collecting")
+        collect_result = collect(extension, workspace)
 
-    if on_phase is not None:
-        on_phase("converting")
-    convert_result = (
-        convert(extension) if output_path is None else convert(extension, output_path)
-    )
+        preprocessor_result = []
+        if extension.preprocessor is not None:
+            if on_phase is not None:
+                on_phase("preprocessing")
+            preprocessor_result = preprocess(extension, workspace)
+
+        if on_phase is not None:
+            on_phase("converting")
+        convert_result = convert(extension, output_path, run=workspace)
     return {
         "collect": collect_result,
         "preprocess": preprocessor_result,

@@ -383,11 +383,14 @@ def test_scheduler_runs_directory_precedence(
         dataflow, "pipeline", lambda **kwargs: calls.append(kwargs) or {}
     )
 
-    worker._collect_in_worker("example", 42, managed=True)
+    workspace = tmp_path / "fallback"
+    workspace.mkdir()
+    worker._collect_in_worker("example", 42, managed=True, workspace=workspace)
 
     run = calls[0].get("saved_run")
     if expected is None:
         assert run is None
+        assert calls[0]["workspace"].directory == workspace
     else:
         assert run.directory.parent == Path(directory(expected))
         assert (run.directory / "run.json").is_file()

@@ -1,4 +1,4 @@
-"""Persistent, exclusively owned collection workspaces and phase checkpoints."""
+"""Collection workspaces and persistent phase checkpoints."""
 
 import json
 import os
@@ -45,14 +45,64 @@ class RunManifest(BaseModel):
     recovery_error_type: str | None = None
 
 
-class SavedRun:
+class RunWorkspace:
+    """Job-local paths for collected data, preprocessing, and staged output."""
+
+    def __init__(self, directory: Path, collector: str) -> None:
+        self.directory = directory.resolve()
+        self.collector = collector
+
+    @property
+    def raw(self) -> Path:
+        """Filesystem destination for the collection phase."""
+        return self.directory / "raw"
+
+    @property
+    def lookup(self) -> Path:
+        """Lookup built by the original preprocessing phase."""
+        return self.directory / "lookup.duckdb"
+
+    @property
+    def graph(self) -> Path:
+        """Graph files staged for managed jobs."""
+        return self.directory / "graph"
+
+    @contextmanager
+    def configuration(
+        self, *, recovery: bool = False, normalize_workers: int | None = None
+    ) -> Iterator[None]:
+        """Temporarily isolate DLT state, overriding deployment pipeline paths."""
+        base = self.directory / "recovery" if recovery else self.directory
+        base.mkdir(exist_ok=True)
+        settings = {"pipelines_dir": str(base / "pipelines")}
+        document: dict = {"pipelines_dir": settings["pipelines_dir"], "pipelines": {}}
+        for suffix in ("collect", "preproc", "convert"):
+            name = f"{self.collector}_{suffix}"
+            scoped: dict = dict(settings)
+            if normalize_workers is not None:
+                scoped["normalize"] = {"workers": normalize_workers}
+            document[name] = scoped
+            document["pipelines"][name] = scoped
+        provider = CustomLoaderDocProvider(
+            "Run workspace storage", lambda: document, supports_secrets=False
+        )
+        providers = Container()[PluggableRunContext].providers
+        previous = providers.providers
+        providers.providers = [provider, *previous]
+        try:
+            yield
+        finally:
+            providers.providers = previous
+
+
+class SavedRun(RunWorkspace):
     """A portable workspace whose paths are relative to its manifest."""
 
     def __init__(self, directory: Path) -> None:
-        self.directory = directory.resolve()
         self.manifest = RunManifest.model_validate_json(
-            (self.directory / "run.json").read_text()
+            (directory / "run.json").read_text()
         )
+        super().__init__(directory, self.manifest.collector)
 
     @classmethod
     def create(
@@ -81,21 +131,6 @@ class SavedRun:
         directory.mkdir(parents=True, mode=0o700)
         (directory / "run.json").write_text(manifest.model_dump_json(indent=2))
         return cls(directory)
-
-    @property
-    def raw(self) -> Path:
-        """Filesystem destination for the collection phase."""
-        return self.directory / "raw"
-
-    @property
-    def lookup(self) -> Path:
-        """Lookup built by the original preprocessing phase."""
-        return self.directory / "lookup.duckdb"
-
-    @property
-    def graph(self) -> Path:
-        """Graph files staged for managed jobs."""
-        return self.directory / "graph"
 
     @contextmanager
     def locked(self) -> Iterator[None]:
@@ -154,33 +189,6 @@ class SavedRun:
         finally:
             if pending is not None:
                 pending.unlink(missing_ok=True)
-
-    @contextmanager
-    def configuration(
-        self, *, recovery: bool = False, normalize_workers: int | None = None
-    ) -> Iterator[None]:
-        """Temporarily isolate DLT state, overriding deployment pipeline paths."""
-        base = self.directory / "recovery" if recovery else self.directory
-        base.mkdir(exist_ok=True)
-        settings = {"pipelines_dir": str(base / "pipelines")}
-        document: dict = {"pipelines_dir": settings["pipelines_dir"], "pipelines": {}}
-        for suffix in ("collect", "preproc", "convert"):
-            name = f"{self.manifest.collector}_{suffix}"
-            scoped: dict = dict(settings)
-            if normalize_workers is not None:
-                scoped["normalize"] = {"workers": normalize_workers}
-            document[name] = scoped
-            document["pipelines"][name] = scoped
-        provider = CustomLoaderDocProvider(
-            "Saved run storage", lambda: document, supports_secrets=False
-        )
-        providers = Container()[PluggableRunContext].providers
-        previous = providers.providers
-        providers.providers = [provider, *previous]
-        try:
-            yield
-        finally:
-            providers.providers = previous
 
     def inspect(self) -> dict:
         """Describe checkpoints and retained package IDs without attaching DLT."""

@@ -38,15 +38,15 @@ def test_pipeline_finishes_collection_and_preprocessing_before_conversion(
     extension = SimpleNamespace(preprocessor=object() if has_preprocessor else None)
     output_path = Path("job-output")
 
-    def collect(extension):
+    def collect(extension, run):
         calls.append("collect")
         return ["source"]
 
-    def preprocess(extension):
+    def preprocess(extension, run):
         calls.append("preprocess")
         return ["lookup"]
 
-    def convert(extension, destination):
+    def convert(extension, destination, *, run):
         calls.append(("convert", destination))
         return ["nodes"]
 
