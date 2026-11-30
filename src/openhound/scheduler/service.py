@@ -6,16 +6,18 @@ import signal
 import tempfile
 import time
 from collections.abc import Callable
-from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from multiprocessing.connection import Connection, wait
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import UUID
 
 import dlt
+import psutil
 from requests import Response
 
 import openhound
@@ -136,6 +138,13 @@ def _subprocess_collect(
     Raises:
         ExtensionNotFoundError: If the collector cannot be found via entrypoints.
     """
+    if (
+        managed
+        and multiprocessing.parent_process() is not None
+        and hasattr(os, "setpgid")
+    ):
+        # DLT's local subprocesses inherit the worker's group.
+        os.setpgid(0, 0)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # Context and redaction surround imports, configuration, pipeline setup, and
     # failure diagnostics. The queue handler applies them before serialization.
@@ -286,6 +295,49 @@ def _collect_in_worker(
     raise ExtensionNotFoundError(f"Collector '{collector_name}' not found.")
 
 
+def _upload_staged_data(
+    transfer: Callable[[bytes | BinaryIO], Response],
+    data: bytes | Path,
+    position: int,
+    result: Connection,
+) -> None:
+    with result:
+        try:
+            if isinstance(data, Path):
+                with data.open("rb") as stream:
+                    stream.seek(position)
+                    transfer(stream)
+            else:
+                transfer(data)
+        except BloodHoundHTTPError as error:
+            result.send(error.code)
+        except Exception as error:  # noqa: BLE001 - sanitize errors across the process boundary
+            # Don't forward response bodies or credentials to the scheduler.
+            result.send(type(error).__name__)
+        else:
+            result.send(None)
+
+
+def _stop_worker_group(group_id: int) -> None:
+    while True:
+        try:
+            os.killpg(group_id, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        for process in psutil.process_iter(["status"]):
+            try:
+                if os.getpgid(process.pid) != group_id:
+                    continue
+            except ProcessLookupError:
+                continue
+            # Orphaned children can remain zombies until the OS reaps them.
+            if process.info["status"] not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                break
+        else:
+            return
+        time.sleep(0.01)
+
+
 class Service:
     """Base scheduler service that checks for available jobs in BloodHound Enterprise.
 
@@ -337,8 +389,9 @@ class Service:
         self.job_running: int | str | None = None
         self.managed_job_id: str | None = None
         self._managed_workspace: Path | None = None
+        self._managed_claim_lost = False
         self.next_heartbeat_at: float | None = None
-        self.client.before_managed_completion_attempt = self._renew_managed_claim_if_due
+        self.client.before_managed_completion_attempt = self._check_managed_claim_if_due
         self.client.send_managed_upload = self._send_upload_with_heartbeats
 
         # Futures/results from the subprocess executor
@@ -426,6 +479,7 @@ class Service:
         self.future = None
         self.job_running = None
         self.managed_job_id = None
+        self._managed_claim_lost = False
         self.next_heartbeat_at = None
 
     def _reset_executor(self) -> None:
@@ -816,24 +870,23 @@ class Service:
         else:
             self.client.end_job(status, message)
 
-    def _renew_managed_claim_if_due(self) -> None:
-        """Send a due heartbeat, or discard the job if Enterprise returns 404."""
+    def _check_managed_claim_if_due(self) -> None:
+        """Send a due heartbeat. The caller discards the job after closing any file."""
         job_id = self.managed_job_id
-        if job_id is not None and self._heartbeat_reports_claim_loss(job_id):
-            self._abort_managed_job(job_id)
+        if job_id is None:
+            return
+        if self._managed_claim_lost:
             raise ManagedJobDiscarded("Managed collector claim lost")
-
-    def _heartbeat_reports_claim_loss(self, job_id: str) -> bool:
-        """Send a due heartbeat and report a 404 without touching local files."""
         deadline = self.next_heartbeat_at
         if deadline is None or time.monotonic() < deadline:
-            return False
+            return
         try:
             self.client.heartbeat_collector_job(job_id)
         except Exception as error:  # noqa: BLE001
             # Transient heartbeat failures must not stop collection.
             if isinstance(error, BloodHoundHTTPError) and error.code == 404:
-                return True
+                self._managed_claim_lost = True
+                raise ManagedJobDiscarded("Managed collector claim lost") from None
             logger.info(
                 "Managed collector job %s heartbeat request failed.",
                 job_id,
@@ -848,57 +901,78 @@ class Service:
         else:
             logger.info("Managed collector job %s heartbeat succeeded.", job_id)
         self.next_heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
-        return False
 
     def _send_upload_with_heartbeats(
-        self, transfer: Callable[[], Response]
-    ) -> Response:
+        self, transfer: Callable[[bytes | BinaryIO], Response], data: bytes | BinaryIO
+    ) -> None:
         job_id = self.managed_job_id
         if job_id is None:
-            return transfer()
-        # Wait for an in-flight transfer to stop using the stream before closing
-        # it or deleting the workspace. Never act on its response after claim loss.
-        with ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="managed-upload"
-        ) as pool:
-            upload = pool.submit(transfer)
-            while not upload.done():
-                wait([upload], timeout=self._time_until_next_heartbeat())
-                if not upload.done() and self._heartbeat_reports_claim_loss(job_id):
-                    upload.cancel()
-                    raise ManagedJobDiscarded("Managed collector claim lost")
-            return upload.result()
+            transfer(data)
+            return
+        # The scheduler only passes staged files here. Reopen by path in the
+        # child rather than serializing the contents or sharing a file offset.
+        source = data if isinstance(data, bytes) else Path(data.name)
+        position = 0 if isinstance(data, bytes) else data.tell()
+        result, sender = self._worker_context.Pipe(duplex=False)
+        with result, sender:
+            upload = self._worker_context.Process(
+                target=_upload_staged_data, args=(transfer, source, position, sender)
+            )
+            upload.start()
+            sender.close()
+            try:
+                while not wait([upload.sentinel], self._time_until_next_heartbeat()):
+                    self._check_managed_claim_if_due()
+            except BaseException:
+                # Requests' timeout does not bound a running transfer. Kill it
+                # on claim loss and join before the caller closes the staged file.
+                upload.kill()
+                raise
+            finally:
+                upload.join()
+                upload.close()
+            # Only read the small result after the process has exited.
+            try:
+                outcome = result.recv()
+            except EOFError:
+                raise RuntimeError(
+                    "Managed collector upload worker exited without a result"
+                ) from None
+        if isinstance(outcome, int):
+            raise BloodHoundHTTPError("Managed collector upload rejected", outcome)
+        if outcome is not None:
+            raise RuntimeError(f"Managed collector upload failed ({outcome})")
 
     def _abort_managed_job(self, job_id: str) -> None:
         """Stop local work and discard the job without sending another report."""
+        self._managed_claim_lost = True
         logger.warning(
             "Managed collector job %s claim lost; stopping collection.", job_id
         )
         future = self.future
-        processes = list((self.executor._processes or {}).values())
-        try:
-            for process in processes:
-                try:
-                    process.kill()
-                except OSError:
-                    logger.exception("Unable to kill worker process.")
-            self.executor.shutdown(wait=True, cancel_futures=True)
-        except Exception:
-            logger.exception(
-                "Error shutting down executor while discarding job %s.", job_id
-            )
-        finally:
-            # Completed workers can leave staged output awaiting upload. Clean
-            # it before discarding the result, regardless of how claim loss arose.
-            if (
-                future is not None
-                and future.done()
-                and not future.cancelled()
-                and future.exception() is None
-            ):
-                self._remove_job_output(future.result())
-            self._clear_running_job()
-            self.executor = self._create_executor()
+        processes = (self.executor._processes or {}).copy()
+        for process in processes.values():
+            process.kill()
+        groups = list(processes) if hasattr(os, "killpg") else []
+        for group_id in groups:
+            _stop_worker_group(group_id)
+        self.executor.shutdown(wait=True, cancel_futures=True)
+        # When the scheduler is PID 1, orphaned DLT children are ours to reap.
+        # Let the executor reap its own workers before waiting by group.
+        for group_id in groups:
+            with suppress(ChildProcessError):
+                while os.waitpid(-group_id, os.WNOHANG)[0]:
+                    pass
+        # Completed workers can leave staged output awaiting upload.
+        if (
+            future is not None
+            and future.done()
+            and not future.cancelled()
+            and future.exception() is None
+        ):
+            self._remove_job_output(future.result())
+        self._clear_running_job()
+        self.executor = self._create_executor()
 
     def _handle_completed_job(self, future: Future[Result]) -> None:
         """Report the completed worker's outcome through the active job API."""
@@ -990,7 +1064,8 @@ class Service:
         try:
             self._end_job(status, message)
         except ManagedJobDiscarded:
-            # The heartbeat path already discarded the job.
+            if self.managed_job_id is not None:
+                self._abort_managed_job(self.managed_job_id)
             return
         if self.managed_job_id is not None and result is not None:
             self._remove_job_output(result)
@@ -1004,11 +1079,12 @@ class Service:
                 logger.exception("Unable to remove output for job %s.", result.job_id)
 
     def _poll_running_job(self) -> None:
-        if self.managed_job_id is not None:
+        job_id = self.managed_job_id
+        if job_id is not None:
             try:
-                self._renew_managed_claim_if_due()
+                self._check_managed_claim_if_due()
             except ManagedJobDiscarded:
-                return
+                self._abort_managed_job(job_id)
         else:
             try:
                 _ = self.client.jobs_current

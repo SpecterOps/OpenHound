@@ -8,6 +8,7 @@ import socket
 import time
 from collections.abc import Callable
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 from urllib.parse import quote
@@ -45,6 +46,8 @@ class ManagedJobOutcome(str, Enum):
 
 MANAGED_JOB_END_MAX_ATTEMPTS = 4
 MANAGED_JOB_END_RETRY_DELAY_SECONDS = 2
+MANAGED_JOB_END_CONNECT_TIMEOUT_SECONDS = 10
+MANAGED_JOB_END_READ_TIMEOUT_SECONDS = 120
 MANAGED_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS = 10
 MANAGED_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS = 20
 SUPPORT_BUNDLE_PART_SIZE = 8 * 1024 * 1024  # 8 MiB
@@ -87,7 +90,11 @@ class BloodHoundEnterprise(BloodHound):
         self._credential_refresh = credential_refresh
         self.before_managed_completion_attempt: Callable[[], None] | None = None
         self.send_managed_upload: (
-            Callable[[Callable[[], requests.Response]], requests.Response] | None
+            Callable[
+                [Callable[[bytes | BinaryIO], requests.Response], bytes | BinaryIO],
+                None,
+            ]
+            | None
         ) = None
 
     def request(
@@ -119,15 +126,15 @@ class BloodHoundEnterprise(BloodHound):
 
     def _send_with_credential_refresh(
         self,
-        send: Callable[[], requests.Response],
+        send: Callable[[], T],
         body: bytes | BinaryIO | None,
         before_attempt: Callable[[], None] | None,
-    ) -> requests.Response:
+    ) -> T:
         position = (
             body.tell() if body is not None and not isinstance(body, bytes) else None
         )
 
-        def send_attempt() -> requests.Response:
+        def send_attempt() -> T:
             if before_attempt is not None:
                 before_attempt()
             return send()
@@ -320,8 +327,8 @@ class BloodHoundEnterprise(BloodHound):
                     path=path,
                     body=body,
                     timeout=(
-                        MANAGED_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS,
-                        MANAGED_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS,
+                        MANAGED_JOB_END_CONNECT_TIMEOUT_SECONDS,
+                        MANAGED_JOB_END_READ_TIMEOUT_SECONDS,
                     ),
                     # Check before sending; /end can remove the claim while in flight.
                     before_attempt=self.before_managed_completion_attempt,
@@ -404,20 +411,23 @@ class BloodHoundEnterprise(BloodHound):
         send_upload = self.send_managed_upload
         request = super().request
 
-        def send_attempt() -> requests.Response:
+        def send_attempt() -> None:
             if send_upload is None:
-                return request("POST", path, data, headers, timeout=(10, 120))
+                request("POST", path, data, headers, timeout=(10, 120))
+                return
 
             # Heartbeats can refresh the main client's credentials during signing.
             # Transfer this attempt with its own fixed key and ID.
             upload_client = BloodHound(self.token_key, self.token_id, self.base_uri)
 
-            def transfer() -> requests.Response:
-                return upload_client.request(
-                    "POST", path, data, headers, timeout=(10, 120)
-                )
-
-            return send_upload(transfer)
+            transfer = partial(
+                upload_client.request,
+                "POST",
+                path,
+                extra_headers=headers,
+                timeout=(10, 120),
+            )
+            send_upload(transfer, data)
 
         self._send_with_credential_refresh(
             send_attempt, data, self.before_managed_completion_attempt

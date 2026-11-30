@@ -10,6 +10,7 @@ import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -17,10 +18,13 @@ from uuid import UUID
 
 import boto3
 import dlt
+import psutil
 import pytest
 import requests
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
+from dlt.common.runners.configuration import PoolRunnerConfiguration
+from dlt.common.runners.pool_runner import create_pool
 from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
 
@@ -441,6 +445,8 @@ def mock_service(mock_bloodhound_api, monkeypatch):
         collector_name="openhound-faker",
         managed=False,
     )
+    # TestClient only handles requests made in the parent process.
+    service.client.send_managed_upload = None
     yield service
     service._clear_running_job()
 
@@ -701,7 +707,7 @@ def test_start_and_heartbeat_collector_job_use_bodyless_requests(
     ]
 
 
-def test_managed_job_lifecycle_requests_use_short_timeouts(mock_service, monkeypatch):
+def test_managed_job_lifecycle_request_timeouts(mock_service, monkeypatch):
     requests_sent = []
     monkeypatch.setattr(
         mock_service.client,
@@ -715,7 +721,11 @@ def test_managed_job_lifecycle_requests_use_short_timeouts(mock_service, monkeyp
         "collector-job-123", ManagedJobOutcome.SUCCEEDED
     )
 
-    assert [request["timeout"] for request in requests_sent] == [(10, 20)] * 3
+    assert [request["timeout"] for request in requests_sent] == [
+        (10, 20),
+        (10, 20),
+        (10, 120),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -3591,65 +3601,139 @@ def managed_completion(mock_service, mock_bloodhound_api, monkeypatch, tmp_path)
 
 
 @pytest.mark.parametrize("during_shutdown", [False, True])
-@pytest.mark.parametrize("heartbeat_status", [200, 404])
+@pytest.mark.parametrize(
+    "heartbeat_status,late_response",
+    [(200, False), (404, False), (404, True)],
+    ids=["renewed", "blocked-upload", "late-401"],
+)
 def test_due_heartbeats_during_upload(
-    managed_completion, monkeypatch, during_shutdown, heartbeat_status
+    managed_completion, monkeypatch, during_shutdown, heartbeat_status, late_response
 ):
     job = managed_completion
     job.state.collector_job_heartbeat_statuses = [200, heartbeat_status]
-    scheduler_thread = threading.get_ident()
     original_request = requests.request
     original_wait = scheduler_service.wait
     upload_started = threading.Event()
     release_upload = threading.Event()
+    disconnected = threading.Event()
     events = []
+    heartbeat_times = []
+    upload_sentinels = []
+    authorizations = []
     refreshes = []
-    job.service.client._credential_refresh = lambda: refreshes.append("unexpected")
 
-    def wait_for_deadline(futures, *, timeout):
-        if release_upload.is_set():
-            done, pending = original_wait(futures, timeout=5)
-            assert not pending, "upload did not finish after release"
-            return done, pending
-        assert upload_started.wait(5)
+    def refresh():
+        refreshes.append(job.clock.now)
+        return BHECredentials(token_id="new-id", token_key="new-key")
+
+    job.service.client._credential_refresh = refresh
+
+    class IngestHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == f"/api/v2/collie-job-queue/{job.job_id}/ingest"
+            self.rfile.read(int(self.headers["Content-Length"]))
+            authorizations.append(self.headers["Authorization"])
+            events.append("ingest")
+            first_upload = not upload_started.is_set()
+            if first_upload:
+                upload_started.set()
+                if heartbeat_status == 404 and not late_response:
+                    # Never reply. Only cancellation should close this socket.
+                    self.connection.settimeout(15)
+                    if self.rfile.read(1) == b"":
+                        disconnected.set()
+                    return
+                assert release_upload.wait(10)
+            self.send_response(401 if first_upload else 202)
+            self.end_headers()
+
+    def wait_for_deadline(objects, timeout):
+        if len(heartbeat_times) == 2:
+            ready = original_wait(objects, timeout=10)
+            assert ready, "upload did not finish after release"
+            return ready
+        assert upload_started.wait(10), "upload did not reach the server"
+        upload_sentinels[:] = objects
         job.clock.sleep(timeout)
+        return []
 
     def request(method, url, **kwargs):
         operation = urlsplit(url).path.rsplit("/", 1)[-1]
         events.append(operation)
+        response = original_request(method, url, **kwargs)
         if operation == "heartbeat":
-            assert threading.get_ident() == scheduler_thread
-            response = original_request(method, url, **kwargs)
-            if events.count("heartbeat") == 2:
+            heartbeat_times.append(job.clock.now)
+            if len(heartbeat_times) == 2 and (heartbeat_status == 200 or late_response):
                 release_upload.set()
-            return response
-        if events == ["ingest"]:
-            assert threading.get_ident() != scheduler_thread
-            upload_started.set()
-            assert release_upload.wait(5), "upload was not heartbeated"
-            assert not kwargs["data"].closed
-            if heartbeat_status == 404:
-                # A late 401 must not trigger credential refresh or another upload.
-                response = requests.Response()
-                response.status_code = 401
-                response._content = b""
-                return response
-        return original_request(method, url, **kwargs)
+                if late_response:
+                    # Make the 401 available before the scheduler sees the lost claim.
+                    assert original_wait(upload_sentinels, timeout=10)
+        return response
 
     monkeypatch.setattr(scheduler_service, "wait", wait_for_deadline)
     monkeypatch.setattr(requests, "request", request)
-    if during_shutdown:
-        job.service._shutdown()
-    else:
-        job.service._poll()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    with ThreadingHTTPServer(("127.0.0.1", 0), IngestHandler) as server:
+        job.service.client.base_uri = f"http://127.0.0.1:{server.server_port}"
+        job.service.client.send_managed_upload = (
+            job.service._send_upload_with_heartbeats
+        )
+        server_thread = threading.Thread(target=server.serve_forever)
+        server_thread.start()
+        try:
+            if during_shutdown:
+                job.service._shutdown()
+            else:
+                job.service._poll()
+            if heartbeat_status == 404 and not late_response:
+                assert disconnected.wait(5), "upload connection was not cancelled"
+        finally:
+            server.shutdown()
+            server_thread.join()
 
     expected = ["ingest", "heartbeat", "heartbeat"]
     if heartbeat_status == 200:
-        expected += ["ingest", "end"]
+        expected += ["ingest", "ingest", "end"]
     assert events == expected
-    assert refreshes == []
+    assert heartbeat_times == [300, 600]
+    assert refreshes == ([600] if heartbeat_status == 200 else [])
+    assert authorizations == ["bhesignature test-id"] + (
+        ["bhesignature new-id"] * 2 if heartbeat_status == 200 else []
+    )
+    assert job.result.uploaded_files == (2 if heartbeat_status == 200 else 0)
     assert job.service.future is job.service.managed_job_id is None
     assert not job.result.output_path.exists()
+
+
+def test_pre_upload_heartbeat_claim_loss_closes_file_before_cleanup(
+    managed_completion, monkeypatch
+):
+    job = managed_completion
+    job.state.collector_job_heartbeat_statuses = [404]
+    open_file = Path.open
+    remove_output = job.service._remove_job_output
+    streams = []
+
+    def open_at_deadline(path, *args, **kwargs):
+        stream = open_file(path, *args, **kwargs)
+        if path in job.result.data_files:
+            streams.append(stream)
+            job.clock.now = job.service.next_heartbeat_at
+        return stream
+
+    def remove_after_close(result):
+        (stream,) = streams
+        assert stream.closed
+        remove_output(result)
+
+    monkeypatch.setattr(Path, "open", open_at_deadline)
+    monkeypatch.setattr(job.service, "_remove_job_output", remove_after_close)
+    job.service._poll()
+
+    assert job.state.managed_events == ["heartbeat"]
+    assert job.state.managed_ingest_requests == []
+    assert not job.result.output_path.exists()
+    assert job.service.future is None
 
 
 def test_no_heartbeat_during_end_request(managed_completion, monkeypatch):
@@ -4014,6 +4098,7 @@ def test_managed_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
 
     executor._processes = {123: Worker()}
     monkeypatch.setattr(executor, "submit", lambda *args: future)
+    monkeypatch.setattr(scheduler_service, "_stop_worker_group", lambda pid: None)
 
     def shutdown(*, wait, cancel_futures):
         assert wait is True
@@ -4045,36 +4130,72 @@ def test_managed_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
     assert mock_bloodhound_api.app.state.job_ended is False
 
 
-def _stage_file_and_wait(workspace):
-    (workspace / "partial.json").write_text("{}")
+def _stage_child_pid_and_wait(workspace):
+    staged_file = workspace / "child.pid"
+    pending = staged_file.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()))
+    pending.rename(staged_file)
     time.sleep(60)
 
 
-def test_managed_heartbeat_claim_loss_kills_a_real_running_process(
+def _collect_with_dlt_child(*args):
+    def collect(*worker_args):
+        workspace = worker_args[-1]
+        config = PoolRunnerConfiguration(
+            pool_type="process", workers=1, start_method="spawn"
+        )
+        with create_pool(config) as pool:
+            pool.submit(_stage_child_pid_and_wait, workspace).result()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(scheduler_service, "_configured_worker_collect", collect)
+        _subprocess_collect(*args)
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="managed POSIX process groups")
+def test_managed_heartbeat_claim_loss_stops_dlt_child_before_workspace_removal(
     mock_service, mock_bloodhound_api, monkeypatch
 ):
     executor = ProcessPoolExecutor(max_workers=1, max_tasks_per_child=1)
     original_submit = executor.submit
     mock_service.executor = executor
     monkeypatch.setattr(
-        executor, "submit", lambda *args: original_submit(_stage_file_and_wait, args[-1])
+        executor,
+        "submit",
+        lambda _, *args: original_submit(_collect_with_dlt_child, *args),
     )
 
     mock_bloodhound_api.app.state.collector_job_heartbeat_statuses = [404]
+    child = None
     try:
         mock_service.run_claimed_job("collector-job-123", {}, {})
         workspace = mock_service._managed_workspace
         assert workspace.is_dir()
-        staged_file = workspace / "partial.json"
+        staged_file = workspace / "child.pid"
         future = mock_service.future
         deadline = time.monotonic() + 10
         while not staged_file.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert staged_file.is_file()
+        child = psutil.Process(int(staged_file.read_text()))
+        assert child.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
         assert future.running()
         workers = list(executor._processes.values())
         assert workers and all(worker.is_alive() for worker in workers)
 
+        remove_tree = scheduler_service.shutil.rmtree
+
+        def remove_after_child_stops(path, *args, **kwargs):
+            if path == workspace:
+                try:
+                    assert child.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+                except psutil.NoSuchProcess:
+                    pass
+            return remove_tree(path, *args, **kwargs)
+
+        monkeypatch.setattr(
+            scheduler_service.shutil, "rmtree", remove_after_child_stops
+        )
         mock_service.next_heartbeat_at = 0
         mock_service._poll()
 
@@ -4085,6 +4206,8 @@ def test_managed_heartbeat_claim_loss_kills_a_real_running_process(
         assert not workspace.exists()
         assert mock_bloodhound_api.app.state.collector_job_end_requests == []
     finally:
+        if child is not None and child.is_running():
+            child.kill()
         for worker in list((executor._processes or {}).values()):
             worker.kill()
         executor.shutdown(wait=True, cancel_futures=True)
