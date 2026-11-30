@@ -1,20 +1,45 @@
+"""Container entry point for the BloodHound Enterprise scheduler."""
+
 import logging
 import signal
 
 import dlt
-import typer
 
 from openhound import config
 from openhound.core.clients.bhe_credentials import AWSBHECredentials
-from openhound.scheduler.service import Service
+from openhound.scheduler.service import POLL_INTERVAL, Service
 from openhound.scheduler.status import SchedulerStatus, serve_status
 
 logger = logging.getLogger(__name__)
 
-service = typer.Typer()
+
+def start() -> None:
+    """Select the mode before loading its credentials and starting the service."""
+    if not config.is_managed():
+        _start_standard()
+    else:
+        _start_managed()
+
+
+def _start_standard() -> None:
+    """Start Standard Collection with the deployment's configured BHE credentials."""
+    bhe_uri = dlt.config["destination.bloodhoundenterprise.url"]
+    collector_name = dlt.config["destination.bloodhoundenterprise.collector_name"]
+    token_key = dlt.secrets["destination.bloodhoundenterprise.token_key"]
+    token_id = dlt.secrets["destination.bloodhoundenterprise.token_id"]
+    logger.info("Initializing service for collector '%s'.", collector_name)
+    Service(
+        bhe_uri=bhe_uri,
+        token_key=token_key,
+        token_id=token_id,
+        collector_name=collector_name,
+        interval=POLL_INTERVAL,
+        managed=False,
+    ).start()
 
 
 def _start_managed() -> None:
+    """Bootstrap a SpecterOps-hosted Cloud Collection beta deployment."""
     status = SchedulerStatus()
 
     def request_shutdown(signum, frame):
@@ -51,26 +76,6 @@ def _start_managed() -> None:
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-
-
-def start():
-    if config.is_managed():
-        _start_managed()
-        return
-
-    bhe_uri = dlt.config["destination.bloodhoundenterprise.url"]
-    collector_name = dlt.config["destination.bloodhoundenterprise.collector_name"]
-    token_key = dlt.secrets["destination.bloodhoundenterprise.token_key"]
-    token_id = dlt.secrets["destination.bloodhoundenterprise.token_id"]
-    logger.info("Initializing service for collector '%s'.", collector_name)
-    Service(
-        bhe_uri=bhe_uri,
-        token_key=token_key,
-        token_id=token_id,
-        collector_name=collector_name,
-        interval=30,
-        credential_refresh=None,
-    ).start()
 
 
 if __name__ == "__main__":

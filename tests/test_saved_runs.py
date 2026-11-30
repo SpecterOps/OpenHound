@@ -28,7 +28,7 @@ from openhound.cli.runs import runs
 from openhound.core.runs import SavedRun
 from openhound.core.upload_package import package_saved_run
 from openhound.destinations.opengraph.destination import opengraph_file
-from openhound.scheduler import dataflow, service
+from openhound.scheduler import dataflow, worker
 
 
 @pytest.mark.parametrize("phase", ["collect", "preprocess", "convert"])
@@ -317,12 +317,12 @@ def test_scheduler_opt_in_persists_failed_run(monkeypatch, tmp_path):
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
     extension = _extension([], "convert")
     monkeypatch.setattr(
-        service.CollectorManager,
+        worker.CollectorManager,
         "from_entrypoint",
         lambda: SimpleNamespace(collectors=[extension]),
     )
     with pytest.raises(RuntimeError, match="conversion interrupted"):
-        service._collect_in_worker("example", 42, managed=True)
+        worker._collect_in_worker("example", 42, managed=True)
     directories = list((tmp_path / "runs").iterdir())
     assert len(directories) == 1
     run = SavedRun(directories[0])
@@ -374,16 +374,16 @@ def test_scheduler_runs_directory_precedence(
         providers, "providers", [EnvironProvider(), ConfigTomlProvider(str(settings))]
     )
     monkeypatch.setattr(
-        service.CollectorManager,
+        worker.CollectorManager,
         "from_entrypoint",
         lambda: SimpleNamespace(collectors=[_extension([])]),
     )
     calls = []
     monkeypatch.setattr(
-        service.dataflow, "pipeline", lambda **kwargs: calls.append(kwargs) or {}
+        dataflow, "pipeline", lambda **kwargs: calls.append(kwargs) or {}
     )
 
-    service._collect_in_worker("example", 42, managed=True)
+    worker._collect_in_worker("example", 42, managed=True)
 
     run = calls[0].get("saved_run")
     if expected is None:
