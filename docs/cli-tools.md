@@ -41,9 +41,7 @@ The equivalent environment variable is `OPENHOUND__RUNS_DIRECTORY`. For persiste
 across container replacement, mount this directory on persistent storage and make
 it writable by the container user.
 Configuring a directory alone does not make a container's filesystem persistent.
-When saved runs are disabled, Standard Collection keeps its existing storage
-paths. Cloud Collection uses a temporary workspace for each job and removes it
-after delivery, failure, or abort.
+Without this setting, a local Python scheduler keeps its existing storage paths.
 Docker images enable saved runs at `/var/lib/openhound/runs` by default, using the
 container filesystem. This image default applies only when `runs_directory` is
 unset; explicit TOML settings and `OPENHOUND__RUNS_DIRECTORY` take precedence.
@@ -135,3 +133,4 @@ Saved workspaces are retained without automatic pruning, including successful
 runs. Plan disk capacity and remove runs only after their data is no longer
 needed and no process owns them. This feature does not import data collected
 before saved runs were enabled.
+

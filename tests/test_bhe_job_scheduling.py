@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import os
-import tempfile
 import time
 import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -357,16 +356,9 @@ def mock_bloodhound_api():
 
 
 @pytest.fixture
-def make_service(mock_bloodhound_api, monkeypatch, request, tmp_path):
+def make_service(mock_bloodhound_api, monkeypatch, request):
     """Build either scheduler mode with the same fake BHE API and executor."""
     monkeypatch.setattr(bloodhound.openhound, "__version__", "0.3.0rc1")
-    monkeypatch.setattr(
-        scheduler_worker,
-        "tempfile",
-        SimpleNamespace(
-            mkdtemp=lambda **kwargs: tempfile.mkdtemp(dir=tmp_path, **kwargs)
-        ),
-    )
 
     class DummyExecutor:
         def __init__(self, *args, **kwargs):
@@ -1803,7 +1795,7 @@ def test_managed_job_retrieves_full_hierarchy_secret_before_dlt_resolution(
     )
     resolved = {}
 
-    def collect(extension, output_path, *, workspace):
+    def collect(extension, output_path):
         resolved.update(
             secret_value=dlt.secrets.get(
                 "sources.source.example.credentials.secret_value", str
@@ -1817,9 +1809,9 @@ def test_managed_job_retrieves_full_hierarchy_secret_before_dlt_resolution(
 
     monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", collect)
 
-    def submit(function, *args, **kwargs):
+    def submit(function, *args):
         future = Future()
-        future.set_result(function(*args, **kwargs))
+        future.set_result(function(*args))
         return future
 
     monkeypatch.setattr(service.worker.executor, "submit", submit)
@@ -1930,7 +1922,7 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
         scheduler_worker.CollectorManager, "from_entrypoint", load_collectors
     )
 
-    def collect(extension, output_path, *, workspace):
+    def collect(extension, output_path):
         if failed:
             logging.getLogger("example_extension.auth").error(
                 "Provider failure: %s", AWS_SECRET_KEY
@@ -1941,10 +1933,10 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
 
     monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", collect)
 
-    def submit(function, *args, **kwargs):
+    def submit(function, *args):
         future = Future()
         try:
-            future.set_result(function(*args, **kwargs))
+            future.set_result(function(*args))
         except Exception as error:  # noqa: BLE001 - emulate ProcessPoolExecutor
             future.set_exception(error)
         return future
@@ -2436,7 +2428,7 @@ def test_managed_poll_starts_claimed_job_and_tracks_worker(
     future = Future()
     submitted = []
 
-    def submit(*args, **kwargs):
+    def submit(*args):
         assert state.collector_job_start_requests == [
             (state.collector_job_claim_response["id"], b"")
         ]
@@ -2499,7 +2491,7 @@ def test_scheduler_modes_run_the_same_collection_worker(
         lambda: SimpleNamespace(collectors=[collector]),
     )
 
-    def pipeline(extension, output_path=None, *, workspace=None, on_phase=None):
+    def pipeline(extension, output_path=None, *, on_phase=None):
         assert extension is collector
         assert (on_phase is not None) is managed
         if on_phase is not None:
@@ -3217,9 +3209,7 @@ def test_managed_scheduler_reconciles_reserved_job_while_draining(
     service.jobs.managed_job_runner = service.jobs._run_prepared_managed_job
     completed = Future()
     completed.set_result(Result({}, job_id))
-    monkeypatch.setattr(
-        service.worker.executor, "submit", lambda *args, **kwargs: completed
-    )
+    monkeypatch.setattr(service.worker.executor, "submit", lambda *args: completed)
 
     method = {
         "claim": "claim_managed_job",
@@ -3825,7 +3815,7 @@ def test_managed_job_uses_shared_poll_loop_without_polling_for_new_jobs(
     future = Future()
     submitted = []
 
-    def submit(*args, **kwargs):
+    def submit(*args):
         assert mock_bloodhound_api.app.state.collector_job_start_requests == [
             ("collector-job-123", b"")
         ]
@@ -3983,9 +3973,7 @@ def test_transient_managed_heartbeat_failures_keep_collection_running(
     attempts = []
 
     clock = FakeClock()
-    monkeypatch.setattr(
-        service.worker.executor, "submit", lambda *args, **kwargs: future
-    )
+    monkeypatch.setattr(service.worker.executor, "submit", lambda *args: future)
     clock.install(monkeypatch)
 
     def heartbeat(job_id):
@@ -4031,12 +4019,7 @@ def test_managed_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
             future.set_exception(BrokenProcessPool("worker killed"))
 
     executor._processes = {123: Worker()}
-    monkeypatch.setattr(executor, "submit", lambda *args, **kwargs: future)
-    monkeypatch.setattr(scheduler_worker, "_worker_exited", lambda pid: False)
-    monkeypatch.setattr(scheduler_worker, "_kill_group", lambda pgid: False)
-    executor._result_queue = SimpleNamespace(
-        _writer=SimpleNamespace(close=lambda: None)
-    )
+    monkeypatch.setattr(executor, "submit", lambda *args: future)
 
     def shutdown(*, wait, cancel_futures):
         assert wait is True
@@ -4077,7 +4060,7 @@ def test_managed_heartbeat_claim_loss_kills_a_real_running_process(
     original_submit = executor.submit
     service.worker.executor = executor
     monkeypatch.setattr(
-        executor, "submit", lambda *args, **kwargs: original_submit(time.sleep, 60)
+        executor, "submit", lambda *args: original_submit(time.sleep, 60)
     )
 
     def lose_claim(job_id):
@@ -4087,8 +4070,6 @@ def test_managed_heartbeat_claim_loss_kills_a_real_running_process(
     try:
         service.jobs.run_claimed_job("collector-job-123", {}, {})
         future = service.worker.future
-        workspace = service.worker._workspace
-        assert workspace.is_dir()
         deadline = time.monotonic() + 10
         while not future.running() and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -4101,7 +4082,6 @@ def test_managed_heartbeat_claim_loss_kills_a_real_running_process(
 
         assert all(not worker.is_alive() for worker in workers)
         assert future.done()
-        assert not workspace.exists()
         assert service.worker.future is None
         assert service.worker.executor is not executor
         assert mock_bloodhound_api.app.state.collector_job_end_requests == []
@@ -4118,9 +4098,7 @@ def test_managed_worker_failure_ends_job_failed(
     service = mock_managed_service
     future = Future()
     future.set_exception(RuntimeError("worker error"))
-    monkeypatch.setattr(
-        service.worker.executor, "submit", lambda *args, **kwargs: future
-    )
+    monkeypatch.setattr(service.worker.executor, "submit", lambda *args: future)
 
     service.jobs.run_claimed_job("collector-job-123", {}, {})
     service._poll()
@@ -4149,9 +4127,7 @@ def test_shutdown_keeps_heartbeating_until_managed_worker_finishes(
             future.set_result(Result(results={}, job_id="collector-job-123"))
 
     clock = FakeClock(finish_worker)
-    monkeypatch.setattr(
-        service.worker.executor, "submit", lambda *args, **kwargs: future
-    )
+    monkeypatch.setattr(service.worker.executor, "submit", lambda *args: future)
     clock.install(monkeypatch)
 
     service.jobs.run_claimed_job("collector-job-123", {}, {})
@@ -4735,9 +4711,7 @@ def test_managed_collection_stages_then_uploads_before_job_end(
         lambda value: tmp_path if value == "/tmp/openhound" else Path(value),
     )
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
-    workspace = tmp_path / "fallback"
-    workspace.mkdir()
-    result = _subprocess_collect("faker", job_id, managed=True, workspace=workspace)
+    result = _subprocess_collect("faker", job_id, managed=True)
     assert result.data_files
     assert mock_bloodhound_api.app.state.managed_ingest_requests == []
     assert mock_bloodhound_api.app.state.ingested_nodes == 0
@@ -4747,7 +4721,6 @@ def test_managed_collection_stages_then_uploads_before_job_end(
     future.set_result(result)
     service.worker.job_running = job_id
     service.worker.future = future
-    service.worker._workspace = workspace
     service.jobs._handle_completed_job(job_id)
 
     state = mock_bloodhound_api.app.state
@@ -4759,12 +4732,36 @@ def test_managed_collection_stages_then_uploads_before_job_end(
     ]
     assert state.job_ended is False
     assert not result.output_path.exists()
-    assert not workspace.exists()
     if saved_runs:
         workspace = result.output_path.parent
         assert (workspace / "run.json").is_file()
         assert (workspace / "raw" / "faker").is_dir()
         assert (workspace / "pipelines" / "faker_convert" / "state.json").is_file()
+
+
+def test_failed_managed_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
+    output = tmp_path / "output"
+    output.mkdir()
+    monkeypatch.setattr(
+        scheduler_worker.tempfile, "mkdtemp", lambda **kwargs: str(output)
+    )
+    collector = SimpleNamespace(name="example", package_version="1", metadata=None)
+    monkeypatch.setattr(
+        scheduler_worker.CollectorManager,
+        "from_entrypoint",
+        lambda: SimpleNamespace(collectors=[collector]),
+    )
+
+    def fail(extension, output_path):
+        (output_path / "partial.json").write_text("partial")
+        raise RuntimeError("conversion failed")
+
+    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", fail)
+    with pytest.raises(ManagedConfigurationError, match="check worker logs"):
+        _subprocess_collect(
+            "example", "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d", managed=True
+        )
+    assert not output.exists()
 
 
 def test_managed_completion_streams_graph_to_api_before_ending(
