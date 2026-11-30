@@ -61,7 +61,7 @@ Each job gets a new run ID, logged with its directory. The workspace contains:
   raw/                 # Collected resource files
   lookup.duckdb        # Original preprocessing database, when applicable
   pipelines/           # Original DLT state and packages
-  graph/               # Cloud Collection staging; removed after delivery or claim loss
+  graph/               # Cloud Collection staging; removed after delivery, claim loss, or a worker crash
   recovery/            # Separate local recovery pipelines, lookup, and graph files
 ```
 

@@ -99,6 +99,8 @@ class BloodHoundEnterprise(BloodHound):
         body: bytes | BinaryIO | None = None,
         extra_headers: dict[str, str] | None = None,
         timeout: tuple[float, float] | None = None,
+        *,
+        before_attempt: Callable[[], None] | None = None,
     ):
         """Make a BHE request, retrying once after a 401 if refresh is configured."""
         send = partial(
@@ -109,7 +111,13 @@ class BloodHoundEnterprise(BloodHound):
             extra_headers=extra_headers,
             timeout=timeout,
         )
-        return self._request_with_credential_refresh(send, body)
+
+        def attempt():
+            if before_attempt is not None:
+                before_attempt()
+            return send()
+
+        return self._request_with_credential_refresh(attempt, body)
 
     def _request_with_credential_refresh(
         self, send: Callable[[], T], body: RequestBody
@@ -322,9 +330,9 @@ class BloodHoundEnterprise(BloodHound):
         failure_message: str | None = None,
         metadata: dict[str, Any] | None = None,
         *,
-        run_attempt: CollectorJobRequestRunner | None = None,
+        before_attempt: Callable[[], None] | None = None,
     ) -> None:
-        """Report a job's final outcome, retrying transient request failures."""
+        """Report a job's final outcome synchronously, retrying transient failures."""
         path = f"/api/v2/collie-job-queue/{job_id}/end"
         payload: dict[str, Any] = {"outcome": outcome.value}
         if failure_message is not None:
@@ -357,24 +365,19 @@ class BloodHoundEnterprise(BloodHound):
             )
 
             try:
-                self._send_collector_job_request(
+                self.request(
+                    method="POST",
                     path=path,
                     body=body,
                     timeout=(
                         CLOUD_JOB_END_CONNECT_TIMEOUT_SECONDS,
                         CLOUD_JOB_END_READ_TIMEOUT_SECONDS,
                     ),
-                    run_attempt=run_attempt,
+                    before_attempt=before_attempt,
                 )
             except CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - redact provider errors
-                if isinstance(error, BloodHoundHTTPError) and error.code == 404:
-                    logger.info(
-                        "Cloud Collection job is no longer actionable; discarding local state.",
-                        extra=log_context,
-                    )
-                    return
                 retryable = self._is_transient_request_error(
                     error,
                     (requests.ConnectionError, requests.Timeout),
