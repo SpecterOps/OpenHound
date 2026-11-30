@@ -20,11 +20,11 @@ from dlt.common.configuration.utils import TraceLogContext
 
 from openhound.scheduler import worker
 from openhound.scheduler.configuration import (
-    ManagedConfigurationError,
+    CloudConfigurationError,
+    cloud_job_configuration,
     job_environment,
-    managed_job_configuration,
 )
-from openhound.scheduler.credentials import managed_collection_configuration
+from openhound.scheduler.credentials import cloud_collection_configuration
 
 DATA = Path(__file__).parent / "test_data"
 
@@ -129,7 +129,7 @@ def test_job_environment_restores_scheduler_token_after_worker_failure(monkeypat
 def test_dlt_source_resolves_nested_settings_and_rule_arrays(params, include, limit):
     selection = params["sources"]["source"]["example"]["selection"]
     selection.update(include=include, limit=limit)
-    with managed_job_configuration(params, {}):
+    with cloud_job_configuration(params, {}):
         (row,) = list(configuration_source())
 
     assert row == {
@@ -159,7 +159,7 @@ def test_dlt_resolves_retrieved_secrets_per_setting_and_preserves_siblings(
     providers = Container()[PluggableRunContext].providers
     previous = providers.providers
     previous_traces = Container()[TraceLogContext]
-    with caplog.at_level(logging.DEBUG), managed_job_configuration(params, secrets):
+    with caplog.at_level(logging.DEBUG), cloud_job_configuration(params, secrets):
         (row,) = list(configuration_source())
         assert row["secret_value"] == "retrieved-secret-value"
         assert row["workspace"] == "job-workspace"
@@ -198,7 +198,7 @@ def test_dynamic_nested_mappings_lists_and_falsy_values_resolve(params):
             }
         }
     }
-    with managed_job_configuration(params, overrides):
+    with cloud_job_configuration(params, overrides):
         resolved = dlt.config.get("sources.source.example.future_options", dict)
         assert resolved == {
             **options,
@@ -252,8 +252,8 @@ def test_collection_excludes_deployment_source_credentials_and_restores_provider
     del params["sources"]["source"]["example"]["credentials"]["endpoint_url"]
 
     with (
-        pytest.raises(ManagedConfigurationError) if failed else nullcontext(),
-        managed_collection_configuration(params, {}),
+        pytest.raises(CloudConfigurationError) if failed else nullcontext(),
+        cloud_collection_configuration(params, {}),
     ):
         (row,) = list(configuration_source())
         assert row["secret_value"] is None
@@ -286,7 +286,7 @@ def test_retrieved_false_zero_and_rule_list_replace_matching_settings(params, se
         "limit": 0,
         "rule": [{"include": True, "match_record": "public/.*"}],
     }
-    with managed_job_configuration(params, secrets):
+    with cloud_job_configuration(params, secrets):
         (row,) = list(configuration_source())
     assert row["include"] is False
     assert row["limit"] == 0
@@ -301,7 +301,7 @@ def test_successive_jobs_do_not_inherit_configuration_or_secrets(
 ):
     original_environment = dict(os.environ)
     try:
-        with managed_job_configuration(params, secrets):
+        with cloud_job_configuration(params, secrets):
             assert (
                 next(iter(configuration_source()))["secret_value"]
                 == "retrieved-secret-value"
@@ -314,7 +314,7 @@ def test_successive_jobs_do_not_inherit_configuration_or_secrets(
     second_job = {
         "sources": {"source": {"example": {"credentials": {"workspace": "second-job"}}}}
     }
-    with managed_job_configuration(second_job, {}):
+    with cloud_job_configuration(second_job, {}):
         (row,) = list(configuration_source())
         assert row["secret_value"] is None
         assert row["workspace"] == "second-job"
@@ -326,7 +326,7 @@ def test_successive_jobs_do_not_inherit_configuration_or_secrets(
 
 
 @pytest.mark.parametrize(
-    "configure", [managed_job_configuration, managed_collection_configuration]
+    "configure", [cloud_job_configuration, cloud_collection_configuration]
 )
 @pytest.mark.parametrize("failed", [False, True], ids=["successful-job", "failed-job"])
 def test_dlt_runtime_writes_are_job_scoped(
@@ -340,8 +340,8 @@ def test_dlt_runtime_writes_are_job_scoped(
     previous = providers.providers
     original_params, original_secrets = deepcopy(params), deepcopy(secrets)
     error_type = (
-        ManagedConfigurationError
-        if configure is managed_collection_configuration
+        CloudConfigurationError
+        if configure is cloud_collection_configuration
         else RuntimeError
     )
     configured = False
@@ -375,9 +375,9 @@ def test_dlt_runtime_writes_are_job_scoped(
 
 
 @pytest.mark.parametrize(
-    "configure", [managed_job_configuration, managed_collection_configuration]
+    "configure", [cloud_job_configuration, cloud_collection_configuration]
 )
-def test_runtime_writes_preserve_managed_setting_precedence(configure):
+def test_runtime_writes_preserve_cloud_setting_precedence(configure):
     params = {"load": {"workers": 4}}
     secrets = {"load": {"workers": 2}}
     with configure(params, secrets):
@@ -403,9 +403,9 @@ def test_flat_configuration_is_rejected_without_exposing_keys_or_values(
 ):
     with (
         pytest.raises(
-            ManagedConfigurationError, match="flat configuration is not supported"
+            CloudConfigurationError, match="flat configuration is not supported"
         ) as error,
-        managed_job_configuration(
+        cloud_job_configuration(
             params if secret_document else document, document if secret_document else {}
         ),
     ):
@@ -416,8 +416,8 @@ def test_flat_configuration_is_rejected_without_exposing_keys_or_values(
 
 def test_empty_params_are_rejected_even_with_retrieved_secrets(secrets):
     with (
-        pytest.raises(ManagedConfigurationError, match="non-empty nested JSON object"),
-        managed_job_configuration({}, secrets),
+        pytest.raises(CloudConfigurationError, match="non-empty nested JSON object"),
+        cloud_job_configuration({}, secrets),
     ):
         pytest.fail("empty params must not reach the pipeline")
 
@@ -427,12 +427,12 @@ def test_custom_sections_and_values_are_passed_to_dlt_without_schema_validation(
         "future_options": {"optional_value": None, "labels": [], "limit": 0},
         "enabled": False,
     }
-    with managed_job_configuration({"custom_pipeline": settings}, {}):
+    with cloud_job_configuration({"custom_pipeline": settings}, {}):
         assert dlt.config.get("custom_pipeline", dict) == settings
 
 
 def test_unused_nested_settings_are_ignored_during_dlt_source_resolution(params):
-    with managed_job_configuration(params, {}):
+    with cloud_job_configuration(params, {}):
         expected = list(configuration_source())
 
     params["unrelated_pipeline"] = {"extra_metadata": ["ignored"]}
@@ -443,7 +443,7 @@ def test_unused_nested_settings_are_ignored_during_dlt_source_resolution(params)
     for rule in source["selection"]["rule"]:
         rule["unused_rule_setting"] = {"arbitrary": None}
 
-    with managed_job_configuration(params, {}):
+    with cloud_job_configuration(params, {}):
         assert list(configuration_source()) == expected
 
 
@@ -453,8 +453,8 @@ def test_dlt_type_errors_are_sanitized_and_provider_is_removed(params, caplog):
     params["sources"]["source"]["example"]["selection"]["limit"] = "private-credential"
     with (
         caplog.at_level(logging.DEBUG),
-        pytest.raises(ManagedConfigurationError) as error,
-        managed_job_configuration(params, {}),
+        pytest.raises(CloudConfigurationError) as error,
+        cloud_job_configuration(params, {}),
     ):
         list(configuration_source())
     assert "could not be resolved" in str(error.value)

@@ -64,13 +64,13 @@ MANAGED_JOB_CLAIM_READ_TIMEOUT_SECONDS = 20
 T = TypeVar("T")
 
 
-def _safe_managed_request_error(error: Exception) -> Exception:
+def _safe_collector_request_error(error: Exception) -> Exception:
     """Preserve actionable status/type without exposing provider response content."""
     if isinstance(error, BloodHoundHTTPError):
-        return BloodHoundHTTPError("Managed collector request failed", error.code)
+        return BloodHoundHTTPError("Cloud Collection request failed", error.code)
     if isinstance(error, requests.RequestException):
-        return type(error)("Managed collector request failed")
-    return RuntimeError("Managed collector request failed")
+        return type(error)("Cloud Collection request failed")
+    return RuntimeError("Cloud Collection request failed")
 
 
 class BloodHoundEnterprise(BloodHound):
@@ -92,7 +92,7 @@ class BloodHoundEnterprise(BloodHound):
         extra_headers: dict[str, str] | None = None,
         timeout: tuple[float, float] | None = None,
     ):
-        """Make a BHE request, refreshing managed credentials once after a 401."""
+        """Make a BHE request, refreshing Cloud Collection credentials once after a 401."""
         position = (
             body.tell() if body is not None and not isinstance(body, bytes) else None
         )
@@ -110,7 +110,7 @@ class BloodHoundEnterprise(BloodHound):
 
         if body is not None and not isinstance(body, bytes) and position is not None:
             body.seek(position)
-        logger.info("BHE authentication failed; refreshing managed credentials.")
+        logger.info("BHE authentication failed; refreshing Cloud Collection credentials.")
         credentials = self._credential_refresh()
         self.token_key = credentials.token_key
         self.token_id = credentials.token_id
@@ -163,13 +163,13 @@ class BloodHoundEnterprise(BloodHound):
                 "Cloud Collection job queue request failed.",
                 extra={"endpoint": path, "job_key": job_key},
             )
-            raise _safe_managed_request_error(error) from None
+            raise _safe_collector_request_error(error) from None
         try:
             return CollectorJobsAvailable.model_validate(response.json())
         except (ValueError, TypeError, KeyError):
             raise RuntimeError("Invalid Cloud Collection queue response") from None
 
-    def claim_managed_job(self, job_id: str) -> CollectorJob:
+    def claim_collector_job(self, job_id: str) -> CollectorJob:
         """Claim job from BHE's Cloud Collection job queue.
 
         This is used only by Cloud Collection deployments and is not
@@ -206,7 +206,7 @@ class BloodHoundEnterprise(BloodHound):
                     },
                 )
                 if not retryable or attempt == MANAGED_JOB_CLAIM_MAX_ATTEMPTS:
-                    raise _safe_managed_request_error(error) from None
+                    raise _safe_collector_request_error(error) from None
                 time.sleep(MANAGED_JOB_CLAIM_RETRY_DELAY_SECONDS)
                 continue
             try:
@@ -251,7 +251,7 @@ class BloodHoundEnterprise(BloodHound):
             ),
         )
 
-    def end_managed_job(
+    def end_collector_job(
         self,
         job_id: str,
         outcome: ManagedJobOutcome,
@@ -326,7 +326,7 @@ class BloodHoundEnterprise(BloodHound):
                 )
 
                 if not retryable or attempt == MANAGED_JOB_END_MAX_ATTEMPTS:
-                    raise _safe_managed_request_error(error) from None
+                    raise _safe_collector_request_error(error) from None
 
                 logger.debug(
                     "Retrying Cloud Collection job end request in %s seconds.",
@@ -363,10 +363,10 @@ class BloodHoundEnterprise(BloodHound):
         content_type: str = "application/json",
         content_encoding: str | None = None,
     ) -> None:
-        """Upload one data file before ending a running managed queue job.
+        """Upload one data file before ending a running Cloud Collection job.
 
         Media type and encoding must match the supplied file. Credentials are
-        refreshed through the same request path used by other managed calls.
+        refreshed through the same request path used by other Cloud Collection calls.
         """
         job_id = UUID(str(collector_job_id))
         headers = {"Content-Type": content_type}

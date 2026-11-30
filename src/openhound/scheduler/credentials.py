@@ -23,10 +23,10 @@ from openhound.core.clients.aws_secrets_manager import (
 )
 from openhound.core.clients.models.jobs import CollectorJob
 from openhound.scheduler.configuration import (
+    CloudConfigurationError,
     JobEnvironment,
-    ManagedConfigurationError,
     _validate_document,
-    managed_job_configuration,
+    cloud_job_configuration,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ _TEMPORARY_ENVIRONMENT_BINDINGS: dict[str, tuple[str, str, JobEnvironment]] = {
 }
 
 
-class CredentialPreparationError(ManagedConfigurationError):
+class CredentialPreparationError(CloudConfigurationError):
     """A Cloud Collection credential preparation failure with safe diagnostics."""
 
     def __init__(
@@ -210,7 +210,7 @@ def _log_collection_failure(error: Exception) -> None:
 
 
 @contextmanager
-def managed_collection_configuration(
+def cloud_collection_configuration(
     params: dict[str, Any], secrets: dict[str, Any]
 ) -> Iterator[None]:
     """Provide job-scoped configuration with credential isolation and safe logging."""
@@ -220,13 +220,13 @@ def managed_collection_configuration(
     try:
         with _safe_sdk_logging():
             try:
-                with managed_job_configuration(params, secrets):
+                with cloud_job_configuration(params, secrets):
                     yield
-            except ManagedConfigurationError:
+            except CloudConfigurationError:
                 raise
             except Exception as error:  # noqa: BLE001 - sanitize collector/SDK failures
                 _log_collection_failure(error)
-                raise ManagedConfigurationError(
+                raise CloudConfigurationError(
                     "Cloud Collection failed; check worker logs"
                 ) from None
     finally:
