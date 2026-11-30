@@ -18,12 +18,12 @@ from openhound.cli.preproc import preprocess
 from openhound.core import validate
 from openhound.core.asset import BaseAsset, EdgeDef, NodeDef
 from openhound.core.collect import CollectContext, Collector
+from openhound.core.configuration import FileFormat, TableFormat
 from openhound.core.convert import ConvertContext, Converter, Method
 from openhound.core.models.extension import Extension
 from openhound.core.preproc import PreProcContext, PreProcessor
 from openhound.core.progress import Progress
 from openhound.core.resources import safe_defer_wrapper, safe_resource_wrapper
-from openhound.core.storage import FileFormat, TableFormat
 
 logger = logging.getLogger(__name__)
 
