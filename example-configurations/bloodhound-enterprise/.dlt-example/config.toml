@@ -1,6 +1,6 @@
 # Example configuration: https://bloodhound.specterops.io/openhound/enterprise#full-configuration-example
 [openhound]
-# Keep Standard Collection enabled for self-hosted deployments.
+# Keep `managed` collection disabled for self-hosted deployments
 managed = false
 # Docker images default saved runs to /var/lib/openhound/runs. To change that
 # path in Docker, override OPENHOUND__RUNS_DIRECTORY in the service environment.
