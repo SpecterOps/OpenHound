@@ -257,7 +257,7 @@ def test_cloud_aws_hands_claimed_credentials_to_worker_with_scheduler_sdk_identi
 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["success", "failure"])
-def test_cloud_aws_credentials_stay_out_of_worker_output_logs_and_reports(
+def test_cloud_aws_job_credentials_stay_isolated(
     aws_managed_service,
     mock_bloodhound_api,
     inline_aws_worker,
@@ -289,6 +289,11 @@ def test_cloud_aws_credentials_stay_out_of_worker_output_logs_and_reports(
         return {"collect": ["account"], "convert": ["graph"]}
 
     monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", collect)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "scheduler-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "scheduler-secret")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "scheduler-session-token")
+    monkeypatch.delenv("AWS_SHARED_CREDENTIALS_FILE", raising=False)
+    scheduler_environment = dict(os.environ)
     output = []
     with caplog.at_level(logging.DEBUG):
         scheduler._poll()
@@ -300,6 +305,13 @@ def test_cloud_aws_credentials_stay_out_of_worker_output_logs_and_reports(
             output = [repr(result), *(path.read_text() for path in result.data_files)]
         scheduler.jobs._handle_completed_job(job_id)
 
+    environment_after_collection = dict(os.environ)
+    changed_variables = sorted(
+        name
+        for name in scheduler_environment.keys() | environment_after_collection.keys()
+        if scheduler_environment.get(name) != environment_after_collection.get(name)
+    )
+    assert not changed_variables, "Cloud collection changed the scheduler environment"
     assert len(handoffs) == 1
     assert "Synthetic provider diagnostic: [REDACTED] [REDACTED]" in caplog.text
     (request,) = state.collector_job_end_requests
