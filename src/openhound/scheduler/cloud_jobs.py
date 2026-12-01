@@ -6,7 +6,6 @@ import signal
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
-from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -19,7 +18,6 @@ from uuid import UUID
 import requests
 
 from openhound.core.clients.aws_secrets_manager import AWSSecretsManager
-from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound import BloodHoundHTTPError
 from openhound.core.clients.bloodhound_enterprise import (
     BloodHoundEnterprise,
@@ -42,7 +40,6 @@ logger = logging.getLogger("openhound.scheduler.service")
 _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS = 60
 HEARTBEAT_INTERVAL = 300  # seconds; BHE's default claim TTL is 15 minutes
 _HEARTBEAT_RETRY_INTERVAL = 30
-_CREDENTIAL_REFRESH_TIMEOUT = 120
 
 
 class CloudRuntimeUnavailableError(RuntimeError):
@@ -92,11 +89,9 @@ class CloudJobs:
         self._pending_cloud_start: PreparedCloudJob | None = None
         self._pending_cloud_failure: str | None = None
         self._pending_cloud_failure_summary = "Credential document is invalid"
-        self._pending_worker_failure: tuple[str, str] | None = None
         self._claim_lost = False
         self._claim_unconfirmed = False
         self._job_ended = False
-        self._refreshing_credentials = False
         self._drain_deadline: float | None = None
         self._upload_failure: str | None = None
         self.next_heartbeat_at: float | None = None
@@ -365,8 +360,6 @@ class CloudJobs:
     ) -> None:
         """Start a validated Cloud Collection job and submit it to the collection worker."""
         self.worker.ensure_idle()
-        if self._pending_worker_failure is not None:
-            raise RuntimeError("Cloud Collection worker failure is still pending")
         if isinstance(job_id, UUID):
             job_id = str(job_id)
         logger.info(
@@ -393,6 +386,7 @@ class CloudJobs:
         try:
             self.worker.start(
                 job_id,
+                report_failure=lambda message: self._end_job(job_id, message),
                 params=params,
                 secrets=secrets,
                 cloud_collection=True,
@@ -421,11 +415,6 @@ class CloudJobs:
                 ),
                 failure_message=failure_message,
                 before_attempt=before_attempt,
-                run_refresh=(
-                    partial(self._run_credential_refresh, job_id)
-                    if self.next_heartbeat_at is not None
-                    else None
-                ),
             )
         except BloodHoundHTTPError as error:
             if error.code != 404:
@@ -436,9 +425,8 @@ class CloudJobs:
             )
 
     def _poll_started_job(self, *, shutting_down: bool = False) -> bool:
-        """Poll collection or finish reporting a stopped worker's failure."""
-        pending_failure = self._pending_worker_failure
-        job_id = pending_failure[0] if pending_failure else self.worker.job_running
+        """Renew active work or deliver its completed result."""
+        job_id = self.worker.job_running
         if job_id is None:
             return False
         assert isinstance(job_id, str)
@@ -448,12 +436,8 @@ class CloudJobs:
                 return False
             if self.worker.done:
                 self._handle_completed_job(job_id)
-            elif pending_failure is None:
+            else:
                 self._renew_claim_if_due(job_id)
-            if self._pending_worker_failure is not None:
-                _, failure = self._pending_worker_failure
-                self._end_job(job_id, failure)
-                self._clear_active_job(job_id)
         except _CloudClaimLost:
             self._abort_cloud_job(job_id)
         except Exception:  # noqa: BLE001 - redact sensitive errors; retain work for retry
@@ -461,27 +445,13 @@ class CloudJobs:
                 "Error reporting completed Cloud Collection job%s; will retry.",
                 " during shutdown" if shutting_down else "",
             )
-        return (
-            self.worker.job_running is not None
-            or self._pending_worker_failure is not None
-        )
+        return self.worker.job_running is not None
 
     def _handle_completed_job(self, job_id: str) -> None:
-        future = self.worker.future
-        assert future is not None
-        if not future.cancelled() and isinstance(future.exception(), BrokenProcessPool):
-            failure = f"Collection worker for '{self.worker.collector_name}' was terminated abruptly"
-            logger.error("%s (job %s).", failure, job_id)
-            # Keep ownership until BHE confirms completion or rejects the claim.
-            # Stop the process group before releasing the staging workspace.
-            self.worker.abort()
-            self._pending_worker_failure = (job_id, failure)
-            # A failed worker is not healthy work. Report its failure without
-            # extending the lease indefinitely if BHE cannot accept /end.
+        result, failure = self.worker.completed_result()
+        if result is None:
             self.next_heartbeat_at = None
             self._claim_unconfirmed = False
-            return
-        result, failure = self.worker.completed_result()
         if result is not None and result.output_path is not None:
             if not self._deliver_result(job_id, result):
                 return
@@ -521,9 +491,7 @@ class CloudJobs:
                         # The due heartbeat already refreshed this identity.
                         data.seek(position)
                         continue
-                    if not self.client.refresh_credentials(
-                        run_refresh=partial(self._run_credential_refresh, job_id)
-                    ):
+                    if not self.client.refresh_credentials():
                         raise
                     data.seek(position)
 
@@ -548,7 +516,6 @@ class CloudJobs:
     def _clear_active_job(self, job_id: str) -> None:
         self.next_heartbeat_at = None
         self._upload_failure = None
-        self._pending_worker_failure = None
         self._claim_lost = False
         self._claim_unconfirmed = False
         self._job_ended = False
@@ -571,15 +538,8 @@ class CloudJobs:
         if self.next_heartbeat_at is None or now < self.next_heartbeat_at:
             return not self._claim_unconfirmed
 
-        # A credential lookup can itself cross a renewal deadline. Reserve a
-        # retry deadline before sending so its supervision cannot recurse here.
-        self.next_heartbeat_at = now + _HEARTBEAT_RETRY_INTERVAL
         try:
-            self.client.heartbeat_cloud_collector_job(
-                job_id,
-                run_refresh=partial(self._run_credential_refresh, job_id),
-                refresh=not self._refreshing_credentials,
-            )
+            self.client.heartbeat_cloud_collector_job(job_id)
         except _CloudClaimLost:
             raise
         except Exception as error:  # noqa: BLE001
@@ -605,32 +565,6 @@ class CloudJobs:
             logger.info("Cloud Collection job %s heartbeat succeeded.", job_id)
         return not self._claim_unconfirmed
 
-    def _run_credential_refresh(
-        self, job_id: str, load: Callable[[], BHECredentials]
-    ) -> BHECredentials:
-        """Bound the whole credential lookup, not just individual socket waits."""
-        deadline = time.monotonic() + _CREDENTIAL_REFRESH_TIMEOUT
-        self._refreshing_credentials = True
-        try:
-            with _job_process(_load_credentials, load) as (receiver, finished):
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise requests.Timeout("BHE credential refresh timed out")
-                    if finished(min(remaining, self._heartbeat_delay(remaining))):
-                        break
-                    # Do not recursively refresh if old credentials are rejected.
-                    self._renew_claim_if_due(job_id)
-                try:
-                    credentials = receiver.recv()
-                except EOFError:
-                    raise RuntimeError("BHE credential refresh exited") from None
-                if not isinstance(credentials, BHECredentials):
-                    raise RuntimeError("BHE credential refresh failed")  # noqa: TRY004
-                return credentials
-        finally:
-            self._refreshing_credentials = False
-
     def _upload_runner(self, job_id: str) -> CollectorJobRequestRunner | None:
         if self.next_heartbeat_at is None:
             return None
@@ -644,7 +578,7 @@ class CloudJobs:
     ) -> None:
         # Check again before a credential-refresh replay.
         self._check_claim_before_request(job_id)
-        with _completion_request(prepare_attempt(), body) as finished:
+        with _upload_request(prepare_attempt(), body) as finished:
             while not finished(self._heartbeat_delay(HEARTBEAT_INTERVAL)):
                 self._renew_claim_if_due(job_id)
 
@@ -654,51 +588,26 @@ class CloudJobs:
             "Cloud Collection job %s claim lost; discarding local job.", job_id
         )
         self._claim_lost = True
-        if self._pending_worker_failure is None:
-            self.worker.abort()
+        self.worker.abort()
         self._clear_active_job(job_id)
 
 
 @contextmanager
-def _completion_request(
+def _upload_request(
     send: CollectorJobRequest, body: RequestBody
 ) -> Iterator[Callable[[float], bool]]:
-    """Run one request that can be stopped even if socket I/O is blocked."""
+    """Run one upload attempt, joining it before the staged file can close."""
     if body is None or isinstance(body, bytes):
         source, position = body, 0
     else:
         # Reopen the staged file in the child so its offset and lifetime are local.
         source, position = Path(body.name), body.tell()
-    with _job_process(_send_completion_request, send, source, position) as (
-        receiver,
-        finished,
-    ):
-        yield finished
-        try:
-            outcome = receiver.recv()
-        except EOFError:
-            raise RuntimeError(
-                "Cloud Collection request exited without a response"
-            ) from None
-
-    if outcome is None:
-        return
-    if isinstance(outcome, int):
-        raise BloodHoundHTTPError("Cloud Collection request rejected", outcome)
-    if outcome == "timeout":
-        raise requests.Timeout("Cloud Collection request timed out")
-    if outcome == "connection":
-        raise requests.ConnectionError("Cloud Collection connection failed")
-    raise RuntimeError("Cloud Collection request failed")
-
-
-@contextmanager
-def _job_process(target: Callable, *args) -> Iterator[tuple[Connection, Callable]]:
-    """Keep SIGINT scheduler-owned from spawn through cancellation and join."""
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     with receiver, sender:
-        process = context.Process(target=target, args=(*args, sender))
+        process = context.Process(
+            target=_send_upload, args=(send, source, position, sender)
+        )
         if hasattr(signal, "pthread_sigmask"):
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
             try:
@@ -709,7 +618,13 @@ def _job_process(target: Callable, *args) -> Iterator[tuple[Connection, Callable
             process.start()
         try:
             sender.close()
-            yield receiver, lambda timeout: bool(wait([process.sentinel], timeout))
+            yield lambda timeout: bool(wait([process.sentinel], timeout))
+            try:
+                outcome = receiver.recv()
+            except EOFError:
+                raise RuntimeError(
+                    "Cloud Collection upload exited without a response"
+                ) from None
         except BaseException:
             process.kill()
             raise
@@ -717,21 +632,18 @@ def _job_process(target: Callable, *args) -> Iterator[tuple[Connection, Callable
             process.join()
             process.close()
 
-
-def _load_credentials(load: Callable[[], BHECredentials], sender: Connection) -> None:
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    if hasattr(signal, "pthread_sigmask"):
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
-    with sender:
-        try:
-            credentials = load()
-        except Exception:  # noqa: BLE001 - never serialize provider exceptions
-            sender.send(None)
-        else:
-            sender.send(credentials)
+    if outcome is None:
+        return
+    if isinstance(outcome, int):
+        raise BloodHoundHTTPError("Cloud Collection upload rejected", outcome)
+    if outcome == "timeout":
+        raise requests.Timeout("Cloud Collection upload timed out")
+    if outcome == "connection":
+        raise requests.ConnectionError("Cloud Collection upload connection failed")
+    raise RuntimeError("Cloud Collection upload failed")
 
 
-def _send_completion_request(
+def _send_upload(
     send: CollectorJobRequest,
     body: bytes | Path | None,
     position: int,

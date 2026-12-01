@@ -446,7 +446,7 @@ def make_service(mock_bloodhound_api, monkeypatch, request):
 
     def create(*, managed=False, status=None, mock_delivery=True):
         if mock_delivery:
-            monkeypatch.setattr(cloud_jobs, "_completion_request", complete_request)
+            monkeypatch.setattr(cloud_jobs, "_upload_request", complete_request)
         service = Service(
             bhe_uri="http://localhost:8000",
             token_key="test-key",
@@ -455,12 +455,6 @@ def make_service(mock_bloodhound_api, monkeypatch, request):
             cloud_collection=managed,
             status=status,
         )
-        if managed:
-            # Mock providers often close over test state and cannot be spawned.
-            # Real credential-process supervision is covered separately.
-            monkeypatch.setattr(
-                service.jobs, "_run_credential_refresh", lambda job, load: load()
-            )
         if status is not None:
             request.addfinalizer(service.worker.close)
         return service
@@ -4179,7 +4173,6 @@ def test_cloud_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
     stateful_managed_service,
     mock_bloodhound_api,
     monkeypatch,
-    tmp_path,
     during_shutdown,
 ):
     service = stateful_managed_service
@@ -4191,9 +4184,6 @@ def test_cloud_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
     future.set_running_or_notify_cancel()
     events = []
     executor = service.worker.executor
-    stage = tmp_path / "graph"
-    stage.mkdir()
-    (stage / "partial.json").write_text("partial")
 
     class Worker:
         pid = None
@@ -4204,16 +4194,11 @@ def test_cloud_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
 
     executor._processes = {123: Worker()}
 
-    def submit(*args, on_staging):
-        on_staging(stage)
-        return future
-
-    monkeypatch.setattr(executor, "submit", submit)
+    monkeypatch.setattr(executor, "submit", lambda *args, **kwargs: future)
 
     def shutdown(*, wait, cancel_futures):
         assert wait is True
         assert cancel_futures is True
-        assert stage.exists()
         events.append("join")
 
     monkeypatch.setattr(executor, "shutdown", shutdown)
@@ -4238,7 +4223,6 @@ def test_cloud_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
     assert service.worker.executor is not executor
     assert service.worker.future is service.worker.job_running is None
     assert service.jobs.next_heartbeat_at is None
-    assert not stage.exists()
     assert state.collector_job_heartbeat_requests == [(job_id, b"")]
     assert state.collector_job_end_requests == []
     assert state.managed_ingest_requests == []
@@ -4321,7 +4305,6 @@ def test_cloud_reports_worker_crash_synchronously(
     mock_managed_service,
     mock_bloodhound_api,
     monkeypatch,
-    tmp_path,
     end_statuses,
     heartbeat_statuses,
     crosses_deadline,
@@ -4337,39 +4320,26 @@ def test_cloud_reports_worker_crash_synchronously(
     monkeypatch.setattr(bloodhound_enterprise, "time", clock)
 
     executor = service.worker.executor
-    output = tmp_path / "staged"
-    output.mkdir()
     events = []
-
-    def kill_group(pid, signum):
-        assert pid == 123 and signum == scheduler_worker.signal.SIGKILL
-        events.append("kill")
 
     def shutdown(*, wait, cancel_futures):
         assert wait and cancel_futures
-        assert output.exists()
-        events.append("reap")
+        events.append("shutdown")
 
-    executor._processes = {123: SimpleNamespace(pid=123)}
-    monkeypatch.setattr(scheduler_worker.os, "killpg", kill_group)
     monkeypatch.setattr(executor, "shutdown", shutdown)
     service.jobs.run_claimed_job(job_id, {}, {})
-    executor.submitted[0][1]["on_staging"](output)
     service.worker.future.set_exception(BrokenProcessPool("worker crashed"))
 
     def unexpected_background_request(*args):
         pytest.fail("/end must run synchronously")
 
-    monkeypatch.setattr(
-        cloud_jobs, "_completion_request", unexpected_background_request
-    )
+    monkeypatch.setattr(cloud_jobs, "_upload_request", unexpected_background_request)
     send = requests.request
 
     def send_request(method, url, **kwargs):
         if url.endswith("/end"):
-            assert service.worker.future is service.worker.job_running is None
-            assert events == ["kill", "reap"]
-            assert not output.exists()
+            assert service.worker.done
+            assert events == ["shutdown"]
             assert kwargs["timeout"] == (10, 120)
             if crosses_deadline and not state.collector_job_end_requests:
                 # The deadline passes while the first /end is in flight.
@@ -4421,7 +4391,8 @@ def test_shutdown_retries_unconfirmed_worker_failure(
 
     assert state.managed_events == ["end"] * max_attempts
     assert state.collector_job_queue_requests == []
-    assert service.worker.future is service.worker.job_running is None
+    assert service.worker.done
+    assert service.worker.job_running == job_id
 
     assert service.jobs.next_heartbeat_at is None
     clock.now = 1200
@@ -4767,16 +4738,18 @@ def test_cloud_end_retry_checks_for_due_heartbeat_before_sending(
     monkeypatch.setattr(bloodhound_enterprise, "time", clock)
 
     def fail_submit(*args, **kwargs):
+        clock.now = 299
         raise RuntimeError("raw-provider-secret")
 
     if launch_failed:
         monkeypatch.setattr(service.worker.executor, "submit", fail_submit)
-    service.jobs.run_claimed_job(job_id, {}, {})
-    if not launch_failed:
+        with pytest.raises(RuntimeError, match="raw-provider-secret"):
+            service.jobs.run_claimed_job(job_id, {}, {})
+    else:
+        service.jobs.run_claimed_job(job_id, {}, {})
         service.worker.future.set_result(Result({}, job_id))
-    clock.now = 299
-
-    service._poll()
+        clock.now = 299
+        service._poll()
 
     assert state.collector_job_heartbeat_requests == [(job_id, b"")]
     if heartbeat_status == 200:
@@ -4981,14 +4954,17 @@ def test_upload_401_deadline_is_checked_before_refresh(
         processes.append(child)
         return child
 
-    remove_output = service.worker._remove_output
+    remove_output = scheduler_worker.shutil.rmtree
 
-    def cleanup(path):
-        assert streams and all(stream.closed for stream in streams)
-        assert all(child._closed for child in processes)
-        if response_first is None:
-            assert disconnected.wait(5), "blocked socket was not closed by cancellation"
-        remove_output(path)
+    def cleanup(path, *args, **kwargs):
+        if path == output:
+            assert streams and all(stream.closed for stream in streams)
+            assert all(child._closed for child in processes)
+            if response_first is None:
+                assert disconnected.wait(5), (
+                    "blocked socket was not closed by cancellation"
+                )
+        return remove_output(path, *args, **kwargs)
 
     monkeypatch.setattr(cloud_jobs, "wait", wait)
     monkeypatch.setattr(requests, "request", request)
@@ -4996,7 +4972,7 @@ def test_upload_401_deadline_is_checked_before_refresh(
     monkeypatch.setattr(
         cloud_jobs.multiprocessing.get_context("spawn"), "Process", process
     )
-    monkeypatch.setattr(service.worker, "_remove_output", cleanup)
+    monkeypatch.setattr(scheduler_worker.shutil, "rmtree", cleanup)
     with ThreadingHTTPServer(("127.0.0.1", 0), DeliveryAPI) as server:
         service.client.base_uri = f"http://127.0.0.1:{server.server_port}"
         thread = Thread(target=server.serve_forever)
@@ -5504,10 +5480,13 @@ def test_cloud_collection_stages_then_uploads_before_job_end(
 
 def test_failed_cloud_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
     output = tmp_path / "openhound-job-test"
-    monkeypatch.setattr(
-        scheduler_worker.tempfile, "gettempdir", lambda: str(tmp_path)
-    )
-    monkeypatch.setattr(scheduler_worker, "uuid4", lambda: SimpleNamespace(hex="test"))
+
+    def staging_directory(*, prefix):
+        assert prefix == "openhound-job-"
+        output.mkdir()
+        return str(output)
+
+    monkeypatch.setattr(scheduler_worker.tempfile, "mkdtemp", staging_directory)
     collector = SimpleNamespace(name="example", package_version="1", metadata=None)
     monkeypatch.setattr(
         scheduler_worker.CollectorManager,
@@ -5520,21 +5499,13 @@ def test_failed_cloud_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
         raise RuntimeError("conversion failed")
 
     monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", fail)
-    registered = []
-
-    def register(path):
-        assert path == output
-        assert not path.exists(), "staging must be registered before allocation"
-        registered.append(path)
 
     with pytest.raises(CloudConfigurationError, match="check worker logs"):
         _subprocess_collect(
             "example",
             "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d",
             cloud_collection=True,
-            on_staging=register,
         )
-    assert registered == [output]
     assert not output.exists()
 
 
