@@ -64,7 +64,6 @@ MANAGED_JOB_CLAIM_CONNECT_TIMEOUT_SECONDS = 10
 MANAGED_JOB_CLAIM_READ_TIMEOUT_SECONDS = 20
 
 T = TypeVar("T")
-type CredentialRefreshRunner = Callable[[Callable[[], BHECredentials]], BHECredentials]
 type RequestBody = bytes | BinaryIO | None
 type CollectorJobRequest = Callable[[RequestBody], object]
 type CollectorJobRequestRunner = Callable[
@@ -101,8 +100,6 @@ class BloodHoundEnterprise(BloodHound):
         timeout: tuple[float, float] | None = None,
         *,
         before_attempt: Callable[[], None] | None = None,
-        run_refresh: CredentialRefreshRunner | None = None,
-        refresh: bool = True,
     ):
         """Make a BHE request, refreshing Cloud Collection credentials once after a 401."""
         send = partial(
@@ -119,18 +116,13 @@ class BloodHoundEnterprise(BloodHound):
                 before_attempt()
             return send()
 
-        if not refresh:
-            return attempt()
-        return self._request_with_credential_refresh(
-            attempt, body, before_attempt, run_refresh
-        )
+        return self._request_with_credential_refresh(attempt, body, before_attempt)
 
     def _request_with_credential_refresh(
         self,
         send: Callable[[], T],
         body: RequestBody,
         before_refresh: Callable[[], None] | None = None,
-        run_refresh: CredentialRefreshRunner | None = None,
     ) -> T:
         position = (
             body.tell() if body is not None and not isinstance(body, bytes) else None
@@ -147,23 +139,17 @@ class BloodHoundEnterprise(BloodHound):
         if before_refresh is not None:
             before_refresh()
         if credentials == (self.token_key, self.token_id):
-            self.refresh_credentials(run_refresh=run_refresh)
+            self.refresh_credentials()
         return send()
 
-    def refresh_credentials(
-        self, *, run_refresh: CredentialRefreshRunner | None = None
-    ) -> bool:
+    def refresh_credentials(self) -> bool:
         """Refresh once when authorized by the caller, returning False if unavailable."""
         if self._credential_refresh is None:
             return False
         logger.info(
             "BHE authentication failed; refreshing Cloud Collection credentials."
         )
-        credentials = (
-            self._credential_refresh()
-            if run_refresh is None
-            else run_refresh(self._credential_refresh)
-        )
+        credentials = self._credential_refresh()
         self.token_key = credentials.token_key
         self.token_id = credentials.token_id
         return True
@@ -319,13 +305,7 @@ class BloodHoundEnterprise(BloodHound):
             ),
         )
 
-    def heartbeat_collector_job(
-        self,
-        job_id: str,
-        *,
-        run_refresh: CredentialRefreshRunner | None = None,
-        refresh: bool = True,
-    ) -> None:
+    def heartbeat_collector_job(self, job_id: str) -> None:
         """Renew the claim for a running Cloud Collection job."""
         self.request(
             method="POST",
@@ -334,8 +314,6 @@ class BloodHoundEnterprise(BloodHound):
                 MANAGED_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS,
                 MANAGED_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS,
             ),
-            run_refresh=run_refresh,
-            refresh=refresh,
         )
 
     def end_collector_job(
@@ -346,7 +324,6 @@ class BloodHoundEnterprise(BloodHound):
         metadata: dict[str, Any] | None = None,
         *,
         before_attempt: Callable[[], None] | None = None,
-        run_refresh: CredentialRefreshRunner | None = None,
     ) -> None:
         """End a claimed Cloud Collection job synchronously."""
         path = f"/api/v2/collie-job-queue/{job_id}/end"
@@ -390,7 +367,6 @@ class BloodHoundEnterprise(BloodHound):
                         MANAGED_JOB_END_READ_TIMEOUT_SECONDS,
                     ),
                     before_attempt=before_attempt,
-                    run_refresh=run_refresh,
                 )
             except CancelledError:
                 raise
@@ -455,8 +431,8 @@ class BloodHoundEnterprise(BloodHound):
     ) -> None:
         """Upload one data file before ending a running Cloud Collection job.
 
-        Media type and encoding must match the supplied file. Credentials are
-        refreshed through the same request path used by other Cloud Collection calls.
+        Media type and encoding must match the supplied file. A custom runner
+        sends one signed attempt; its caller owns credential refresh and replay.
         """
         job_id = UUID(str(collector_job_id))
         headers = {"Content-Type": content_type}

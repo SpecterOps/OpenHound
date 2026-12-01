@@ -533,7 +533,7 @@ WORKER_SECRET = "worker-example-secret-key"
 
 
 def _spawned_log_collection(
-    collector, job_id, params, credentials, managed, environment, **kwargs
+    collector, job_id, params, credentials, managed, environment
 ):
     """Run the real job/configuration bridge; replace only collection/network IO."""
     from dlt.common import logger as dlt_logger
@@ -541,7 +541,7 @@ def _spawned_log_collection(
     from openhound.core.logging import logger_override
     from openhound.scheduler import worker
 
-    def collect(*args, **kwargs):
+    def collect(*args):
         directory = Path(os.environ["WORKER_TEST_DIRECTORY"])
         assert os.environ["AWS_ACCESS_KEY_ID"] == WORKER_ACCESS
         assert os.environ["AWS_SECRET_ACCESS_KEY"] == WORKER_SECRET
@@ -591,7 +591,7 @@ def _spawned_log_collection(
 
     worker._collect_in_worker = collect
     return worker._subprocess_collect(
-        collector, job_id, params, credentials, managed, environment, **kwargs
+        collector, job_id, params, credentials, managed, environment
     )
 
 
@@ -653,8 +653,8 @@ def test_real_spawned_worker_routes_redacted_records_and_survives_replacement(
                 patch.setattr(
                     executor,
                     "submit",
-                    lambda function, *args, submit=submit, **kwargs: submit(
-                        _spawned_log_collection, *args, **kwargs
+                    lambda function, *args, submit=submit: submit(
+                        _spawned_log_collection, *args
                     ),
                 )
                 scheduler.jobs.run_claimed_job(

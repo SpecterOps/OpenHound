@@ -2,8 +2,8 @@
 
 Cloud Collection renews a started job every 300 seconds, measured from the
 previous heartbeat attempt's start. Temporary heartbeat failures retry after
-30 seconds. The handler keeps renewing during collection, normal worker exit,
-staged uploads, and graceful scheduler shutdown.
+30 seconds. The handler keeps renewing during collection, staged uploads, and
+graceful scheduler shutdown.
 
 The BHE client owns request signing. The Cloud Collection handler authorizes
 credential refresh and replay after checking a due heartbeat. A heartbeat 404
@@ -11,34 +11,26 @@ stops delivery without another upload, credential refresh, or `/end`. An
 inconclusive due check defers delivery rather than authorizing a replay.
 Acknowledged files are not sent again.
 
-Uploads run one file attempt at a time in a spawned subprocess. This keeps
-signing and slow socket I/O cancellable. Credential refresh also runs in a
-supervised subprocess, with a 120-second total limit. The scheduler retains
-SIGINT handling throughout subprocess startup and shutdown.
+Uploads run one file attempt at a time in a spawned subprocess so signing and
+slow socket I/O do not block heartbeats. Claim loss cancels and joins the upload
+before closing its staged file. The scheduler retains SIGINT handling throughout
+upload startup and shutdown. Credential retrieval keeps its existing synchronous
+behavior; this change does not add a total credential-refresh deadline.
 
 `/end` stays synchronous, with a 10-second connect and 120-second read timeout.
 Every attempt, including an authenticated replay, checks for a due heartbeat.
 Heartbeats never overlap an in-flight `/end`.
 
-## Worker supervision
+## Scope
 
-The shared worker still uses its existing spawned, one-job process pool and
-collection/storage pipeline. Cloud jobs additionally register their process
-group before collection and their staging path before creating graph files.
-The scheduler checks actual worker exit, not only the executor's future: a
-forked DLT child can inherit the pipe that the executor uses to detect death.
+Heartbeat and delivery policy belong to the Cloud Collection handler. On claim
+loss it calls the existing collection worker's `abort()` API. Worker startup,
+exit detection, process-pool behavior, descendant cleanup, and collection storage
+are unchanged. When the worker reports a collection failure, the handler stops
+renewing while reporting that failure.
 
-On claim loss or abrupt death, stop the job's process group and wait for its
-children before deleting staged graph files or releasing the slot. Teardown
-failure retains local ownership and blocks further requests for a lost claim.
-A crashed worker's failure can be reported to BHE, but it is not heartbeated
-while reporting retries. Saved-run raw data, lookup data, and metadata remain
-available; Standard Collection is unchanged.
-
-The supported Linux container runs the scheduler as PID 1, so it can reap
-adopted DLT children. CI includes real process tests in that configuration,
-including `spawn`, an explicit `fork` regression fixture, partial result writes,
-and claim loss. Do not infer live deployment settings from a fixture alone.
+This change does not add worker process-tree supervision, require saved runs,
+or provide recovery across OpenHound instances. Standard Collection is unchanged.
 
 ## Expiry release gate
 
@@ -48,19 +40,17 @@ Keep BHE claim expiry disabled until all of these pass on the rollout build:
    successful heartbeat on a running AWS job, **both before its first ingest**.
    Confirm that the timestamp advances. Ingest renews the lease too, so a
    post-ingest observation cannot establish that heartbeats work.
-2. On Linux with the deployment's effective Python/DLT settings, kill the
-   collection worker. Confirm that renewal stops and all surviving children
-   and staged-file handles close before cleanup or another job.
-3. Lose the claim during collection and a blocked upload. Confirm no refresh,
+2. Lose the claim during collection and a blocked upload. Confirm no refresh,
    replay, or `/end` follows a heartbeat 404, including either ordering of a
-   simultaneous upload 401. Exercise scheduler SIGINT during upload startup.
-4. In an isolated local BHE with expiry enabled, verify both a non-heartbeating
+   simultaneous upload 401. Confirm the existing worker cancellation API is
+   invoked. Exercise scheduler SIGINT during upload startup.
+3. In an isolated local BHE with expiry enabled, verify both a non-heartbeating
    claim's expiry/requeue and a heartbeating job's survival past its original
    deadline and an actual sweeper tick. Finish with successful ingest and `/end`.
 
-Local emulated AWS collection and synthetic fault injection are distinct from
-validation of a live stage/customer deployment. Do not enable expiry in a
-deployment solely because local tests passed.
+Local emulated AWS collection is distinct from validation of a live
+stage/customer deployment. Validate the deployment's worker and instance
+termination behavior separately before enabling expiry there.
 
 ### Faster local expiry checks
 

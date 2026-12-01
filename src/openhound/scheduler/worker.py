@@ -6,7 +6,6 @@ import os
 import shutil
 import signal
 import tempfile
-import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -14,13 +13,10 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from queue import Empty
 from threading import Thread
 from typing import Any, BinaryIO
-from uuid import uuid4
 
 import dlt
-import psutil
 
 import openhound
 import openhound.core.logging as openhound_logging
@@ -46,10 +42,6 @@ logger = logging.getLogger("openhound.scheduler.service")
 
 class ExtensionNotFoundError(Exception):
     """Raised when the configured collector extension cannot be found."""
-
-
-class _WorkerStartError(Exception):
-    """A worker launch failure with a message safe to report to BHE."""
 
 
 @dataclass
@@ -83,23 +75,12 @@ def _subprocess_collect(
     environment: JobEnvironment | None = None,
     *,
     on_phase: Callable[[str], None] | None = None,
-    on_staging: Callable[[Path | int], None] | None = None,
 ) -> Result:
     """Run the DLT pipeline for the specified collector in a subprocess.
 
     Loads the collector by name from Python entrypoints. Cloud Collection jobs stage
     OpenGraph files for delivery after collection completes.
     """
-    if (
-        cloud_collection
-        and multiprocessing.parent_process() is not None
-        and hasattr(os, "setpgid")
-    ):
-        # DLT subprocesses inherit the worker's group so abort can stop them too.
-        os.setpgid(0, 0)
-        if on_staging is not None:
-            # Register the group before collection can create any descendants.
-            on_staging(os.getpid())
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # Context and redaction surround imports, configuration, pipeline setup, and
     # failure diagnostics. The queue handler applies them before serialization.
@@ -111,13 +92,7 @@ def _subprocess_collect(
     ):
         try:
             return _configured_worker_collect(
-                collector_name,
-                job_id,
-                params,
-                secrets,
-                cloud_collection,
-                on_phase=on_phase,
-                on_staging=on_staging,
+                collector_name, job_id, params, secrets, cloud_collection, on_phase
             )
         except CloudConfigurationError:
             # AWS failures were diagnosed inside the SDK logging controls;
@@ -153,9 +128,7 @@ def _configured_worker_collect(
     params: dict[str, Any] | None,
     secrets: dict[str, Any] | None,
     cloud_collection: bool,
-    *,
-    on_phase: Callable[[str], None] | None,
-    on_staging: Callable[[Path | int], None] | None,
+    on_phase: Callable[[str], None] | None = None,
 ) -> Result:
     configured = params is not None or secrets is not None
     # Retain SDK logging and source-credential isolation; authentication belongs
@@ -173,9 +146,9 @@ def _configured_worker_collect(
     # Install configuration before importing collectors or constructing pipelines:
     # both can resolve DLT settings. Always remove it, including on worker failure.
     with configuration:
-        return _collect_in_worker(
-            collector_name, job_id, cloud_collection, on_phase, on_staging=on_staging
-        )
+        if on_phase is None:
+            return _collect_in_worker(collector_name, job_id, cloud_collection)
+        return _collect_in_worker(collector_name, job_id, cloud_collection, on_phase)
 
 
 def _collect_in_worker(
@@ -183,8 +156,6 @@ def _collect_in_worker(
     job_id: int | str,
     cloud_collection: bool,
     on_phase: Callable[[str], None] | None = None,
-    *,
-    on_staging: Callable[[Path | int], None] | None = None,
 ) -> Result:
     available_collectors = CollectorManager.from_entrypoint()
 
@@ -231,7 +202,7 @@ def _collect_in_worker(
                 output_path = (
                     saved_run.graph
                     if saved_run
-                    else Path(tempfile.gettempdir(), f"openhound-job-{uuid4().hex}")
+                    else Path(tempfile.mkdtemp(prefix="openhound-job-"))
                 )
             if saved_run:
                 logger.info(
@@ -241,12 +212,6 @@ def _collect_in_worker(
                 options: dict[str, Any] = {}
                 if output_path is not None or saved_run is not None:
                     options["output_path"] = output_path
-                if output_path is not None and on_staging is not None:
-                    # Publish before allocation, even if collection never returns.
-                    on_staging(output_path)
-                if cloud_collection and saved_run is None:
-                    assert output_path is not None
-                    output_path.mkdir(mode=0o700)
                 if saved_run is not None:
                     options["saved_run"] = saved_run
                 if on_phase is not None:
@@ -280,12 +245,6 @@ class CollectionWorker:
         self.status = status
         self.job_running: int | str | None = None
         self.future: Future[Result] | None = None
-        self._staged_output: Any = None
-        self._cloud_pid: int | None = None
-        self._cloud_group: int | None = None
-        self._cloud_process: multiprocessing.process.BaseProcess | None = None
-        self._cloud_stopped = False
-        self._cloud_stage: Path | None = None
         self._phase_queue: Any = None
         self._phase_listener: Thread | None = None
         self._worker_context = multiprocessing.get_context("spawn")
@@ -331,7 +290,7 @@ class CollectionWorker:
         self,
         job_id: int | str,
         *,
-        report_failure: Callable[[str], object] | None = None,
+        report_failure: Callable[[str], object],
         params: dict[str, Any] | None = None,
         secrets: dict[str, Any] | None = None,
         cloud_collection: bool = False,
@@ -346,12 +305,6 @@ class CollectionWorker:
                 report_worker_phase, self._phase_queue, attempt
             )
         try:
-            if cloud_collection:
-                manager = self._worker_logging.manager
-                assert manager is not None
-                # The child registers its process group, then its staging path.
-                self._staged_output = manager.Queue()
-                options["on_staging"] = self._staged_output.put
             self.future = self.executor.submit(
                 _subprocess_collect,
                 self.collector_name,
@@ -362,60 +315,31 @@ class CollectionWorker:
                 *((dict(environment),) if cloud_collection and environment else ()),
                 **options,
             )
-            if cloud_collection:
-                # Keep the attempt's process even when the executor replaces it.
-                self._cloud_process = next(
-                    (
-                        process
-                        for process in (self.executor._processes or {}).values()
-                        if isinstance(process, multiprocessing.process.BaseProcess)
-                    ),
-                    None,
-                )
-                if self._cloud_process is not None:
-                    self._cloud_pid = self._cloud_process.pid
         except BrokenProcessPool:
             logger.exception("Failed to submit job %s: process pool is broken.", job_id)
             try:
                 self._reset_executor()
-            except Exception:
-                if report_failure is not None:
-                    self.release()
-                    raise
-                logger.exception("Error recreating the collection executor.")
-            self._fail_start(
-                f"Failed to start collector '{self.collector_name}': worker pool was broken",
-                report_failure,
-            )
+                report_failure(
+                    f"Failed to start collector '{self.collector_name}': worker pool was broken"
+                )
+            finally:
+                self.release()
         except Exception as error:
             logger.error(
                 "Failed to submit job %s.",
                 job_id,
                 extra={"job_id": job_id, "error_type": type(error).__name__},
             )
-            self._fail_start(
-                f"Failed to start collector '{self.collector_name}'", report_failure
-            )
-            if report_failure is not None:
-                raise
+            try:
+                report_failure(f"Failed to start collector '{self.collector_name}'")
+            finally:
+                self.release()
+            raise
         else:
             if attempt is not None and self.status is not None:
                 self.future.add_done_callback(
                     partial(self._worker_finished, self.status, attempt)
                 )
-
-    def _fail_start(
-        self, message: str, report_failure: Callable[[str], object] | None
-    ) -> None:
-        if report_failure is None:
-            # Let the job handler report and retry this like any other result.
-            self.future = Future()
-            self.future.set_exception(_WorkerStartError(message))
-            return
-        try:
-            report_failure(message)
-        finally:
-            self.release()
 
     @staticmethod
     def _worker_finished(
@@ -430,71 +354,14 @@ class CollectionWorker:
 
     @property
     def done(self) -> bool:
-        self._read_cloud_resources()
-        if self.future is not None and self._cloud_pid is not None:
-            exited = _process_exited(self._cloud_pid)
-            if not self.future.done() and exited:
-                # A forked DLT child can hold the executor's exit pipe open.
-                # Stop it so the executor can report the original worker's death.
-                self._stop_cloud_executor(force=True)
-            elif self.future.done() and not exited:
-                # A result is published before multiprocessing runs exit hooks.
-                # Keep renewing while the worker closes its files normally.
-                return False
         return self.future is not None and self.future.done()
-
-    def _read_cloud_resources(self) -> None:
-        if self._staged_output is None:
-            return
-        while True:
-            try:
-                resource = self._staged_output.get_nowait()
-            except Empty:
-                return
-            if isinstance(resource, int):
-                self._cloud_pid = self._cloud_group = resource
-            else:
-                self._cloud_stage = resource
-
-    def _stop_cloud_executor(self, *, force: bool) -> None:
-        if self._cloud_stopped:
-            return
-        self._read_cloud_resources()
-        process = self._cloud_process
-        if process is not None and force:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        # Registration completes before DLT starts, including if the worker died
-        # between our first resource read and kill.
-        self._read_cloud_resources()
-        if self._cloud_group is not None:
-            _kill_cloud_group(self._cloud_group)
-        if force and self.future is not None and not self.future.done():
-            with self.executor._shutdown_lock:
-                # Python 3.13 may replace a retiring worker even during shutdown.
-                # Prevent that final replacement from inheriting a closed writer.
-                self.executor._idle_worker_semaphore.release()
-                if not self.future.done() and self.executor._result_queue is not None:
-                    # A worker killed halfway through a result leaves recv blocked
-                    # unless the parent's copy of the writer is closed as well.
-                    self.executor._result_queue._writer.close()
-        self.executor.shutdown(wait=True, cancel_futures=True)
-        if self._cloud_group is not None:
-            _reap_cloud_group(self._cloud_group)
-        self._cloud_stopped = True
 
     def completed_result(self) -> tuple[Result | None, str | None]:
         """Read the worker result or a safe failure message, retaining it for retries."""
         future = self.future
         assert future is not None
-        if self._cloud_pid is not None:
-            self._stop_cloud_executor(force=False)
         try:
             result = future.result()
-        except _WorkerStartError as error:
-            return None, str(error)
         except ExtensionNotFoundError:
             logger.error(
                 f"Collector '{self.collector_name}' not found. Marking job as failed."
@@ -533,52 +400,21 @@ class CollectionWorker:
 
     def release(self, result: Result | None = None) -> None:
         """Discard the finished job and any staged output supplied by its handler."""
-        if self._cloud_pid is not None:
-            self._stop_cloud_executor(force=False)
         if result is not None and result.output_path is not None:
-            self._remove_output(result.output_path)
-        if self._cloud_stopped:
-            self.executor = self._create_executor()
-        self._staged_output = None
-        self._cloud_pid = self._cloud_group = None
-        self._cloud_process = None
-        self._cloud_stage = None
-        self._cloud_stopped = False
+            try:
+                shutil.rmtree(result.output_path)
+            except OSError:
+                logger.exception("Unable to remove output for job %s.", result.job_id)
         self.future = None
         self.job_running = None
 
-    def _remove_output(self, path: Path) -> None:
-        try:
-            shutil.rmtree(path)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            logger.exception("Unable to remove output for job %s.", self.job_running)
-            if self._staged_output is not None:
-                raise
-
     def abort(self) -> None:
         """Kill and reap the worker, discard its result, and replace the pool."""
-        self._read_cloud_resources()
-        if self._cloud_pid is not None:
-            # Fail closed: do not delete staging or free the slot if teardown fails.
-            self._stop_cloud_executor(force=True)
-            if self._cloud_stage is not None:
-                self._remove_output(self._cloud_stage)
-            self.release()
-            return
         future = self.future
+        processes = list((self.executor._processes or {}).values())
         try:
-            processes = list((self.executor._processes or {}).values())
             for process in processes:
                 try:
-                    if hasattr(os, "killpg") and process.pid is not None:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass  # The worker may not have entered its group yet.
-                        else:
-                            continue
                     process.kill()
                 except OSError:
                     logger.exception("Unable to kill worker process.")
@@ -595,26 +431,12 @@ class CollectionWorker:
                 and future.exception() is None
             ):
                 result = future.result()
-            if result is None and self._staged_output is not None:
-                try:
-                    output = self._staged_output.get_nowait()
-                except Empty:
-                    pass
-                except (OSError, EOFError):
-                    logger.exception("Unable to read the staged collection path.")
-                else:
-                    self._remove_output(output)
-            if result is None and self._cloud_stage is not None:
-                self._remove_output(self._cloud_stage)
             self.release(result)
             self.executor = self._create_executor()
 
     def close(self) -> None:
         try:
-            if self._cloud_pid is not None:
-                self._stop_cloud_executor(force=True)
-            else:
-                self.executor.shutdown(wait=True, cancel_futures=True)
+            self.executor.shutdown(wait=True, cancel_futures=True)
         finally:
             try:
                 if self._phase_listener is not None:
@@ -626,65 +448,3 @@ class CollectionWorker:
                     self._phase_listener = None
             finally:
                 self._worker_logging.close()
-
-
-def _process_exited(pid: int) -> bool:
-    """Observe exit without stealing the executor's child wait status."""
-    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
-        try:
-            return (
-                os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                is not None
-            )
-        except ChildProcessError:
-            return True
-    try:
-        return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
-    except psutil.NoSuchProcess:
-        return True
-
-
-def _kill_cloud_group(pgid: int) -> None:
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        # macOS can return EPERM for a group whose last member has already exited.
-        # Do not hide a real failure to stop a live job-owned process.
-        for process in psutil.process_iter():
-            try:
-                if (
-                    os.getpgid(process.pid) == pgid
-                    and process.status() != psutil.STATUS_ZOMBIE
-                ):
-                    raise
-            except (ProcessLookupError, psutil.NoSuchProcess):
-                continue
-
-
-def _reap_cloud_group(pgid: int) -> None:
-    """Wait for job-owned descendants before workspace cleanup or slot reuse."""
-    deadline = time.monotonic() + 10
-    while True:
-        try:
-            while os.waitpid(-pgid, os.WNOHANG)[0]:
-                pass
-        except ChildProcessError:
-            pass
-        remaining = False
-        for process in psutil.process_iter():
-            try:
-                if os.getpgid(process.pid) == pgid and (
-                    os.getpid() == 1 or process.status() != psutil.STATUS_ZOMBIE
-                ):
-                    remaining = True
-                    break
-            except (ProcessLookupError, psutil.NoSuchProcess):
-                continue
-        if not remaining:
-            return
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Cloud Collection descendants have not exited")
-        _kill_cloud_group(pgid)
-        time.sleep(0.01)
