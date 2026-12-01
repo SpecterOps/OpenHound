@@ -165,14 +165,17 @@ class CloudJobs:
                 return job
         return None
 
-    def _report_cloud_credential_failure(self, job_id: str) -> None:
+    def _report_cloud_failure(self, job_id: str) -> None:
         # Retain the unresolved ID if reporting exhausts its retries. On the next
         # poll retry end, rather than claiming or retrieving another job.
         self._pending_cloud_failure = job_id
-        self._end_job(job_id, self._pending_cloud_failure_summary)
+        try:
+            self._end_job(job_id, self._pending_cloud_failure_summary)
+        except _CloudClaimLost:
+            # Submission already failed; there is no running worker to abort.
+            pass
         self._pending_cloud_failure = None
-        if self.status is not None:
-            self.status.release(job_id)
+        self._clear_active_job(job_id)
 
     def _load_cloud_credentials(
         self, job: CollectorJob
@@ -268,7 +271,7 @@ class CloudJobs:
             )
             self._pending_cloud_claim = None
             self._pending_cloud_failure_summary = error.summary
-            self._report_cloud_credential_failure(str(job.id))
+            self._report_cloud_failure(str(job.id))
             return None
 
         # Secret retrieval may have consumed the remaining lease time.
@@ -299,8 +302,8 @@ class CloudJobs:
         )
         self._clear_pending_cloud_start()
         self._pending_cloud_failure = None
-        if self.status is not None and job_id is not None:
-            self.status.release(job_id)
+        if job_id is not None:
+            self._clear_active_job(job_id)
 
     def _require_cloud_runtime(self) -> Callable[[PreparedCloudJob], None]:
         if self.cloud_job_runner is None:
@@ -321,7 +324,7 @@ class CloudJobs:
         runner = self._require_cloud_runtime()
         try:
             if self._pending_cloud_failure is not None:
-                self._report_cloud_credential_failure(self._pending_cloud_failure)
+                self._report_cloud_failure(self._pending_cloud_failure)
                 return
             prepared = self._pending_cloud_start
             if prepared is None:
@@ -383,10 +386,15 @@ class CloudJobs:
         self._clear_pending_cloud_start()
         logger.info("Cloud Collection job %s started successfully.", job_id)
         self.next_heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
+
+        def report_failure(message: str) -> None:
+            self._pending_cloud_failure_summary = message
+            self._report_cloud_failure(job_id)
+
         try:
             self.worker.start(
                 job_id,
-                report_failure=lambda message: self._end_job(job_id, message),
+                report_failure=report_failure,
                 params=params,
                 secrets=secrets,
                 cloud_collection=True,
@@ -394,7 +402,10 @@ class CloudJobs:
                 attempt=attempt,
             )
         finally:
-            if self.worker.job_running is None:
+            if (
+                self.worker.job_running is None
+                and self._pending_cloud_failure != job_id
+            ):
                 self._clear_active_job(job_id)
 
     def _end_job(self, job_id: str, failure_message: str | None) -> None:

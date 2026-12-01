@@ -4390,7 +4390,14 @@ def test_cloud_worker_failure_ends_job_failed(
         ([404], [], True, ["end"]),
         ([500], [404], True, ["end", "heartbeat"]),
     ],
-    ids=["accepted", "end-lost", "renewed", "not-due", "end-not-found", "heartbeat-lost"],
+    ids=[
+        "accepted",
+        "end-lost",
+        "renewed",
+        "not-due",
+        "end-not-found",
+        "heartbeat-lost",
+    ],
 )
 def test_cloud_reports_worker_crash_synchronously(
     mock_managed_service,
@@ -4455,7 +4462,7 @@ def test_cloud_reports_worker_crash_synchronously(
             "job_id": job_id,
             "body": {
                 "outcome": "failed",
-                "failure_message": "Collection worker for 'openhound-faker' was terminated abruptly",
+                "failure_message": "Collection worker for 'openhound-sample' was terminated abruptly",
             },
         }
     ] * expected_requests.count("end")
@@ -4499,7 +4506,11 @@ def test_shutdown_retries_unconfirmed_worker_failure(
 @pytest.mark.parametrize("failure_type", [RuntimeError, BrokenProcessPool])
 @pytest.mark.parametrize("heartbeat_status", [200, 404])
 def test_worker_failure_checks_due_claim_before_end(
-    mock_managed_service, mock_bloodhound_api, monkeypatch, failure_type, heartbeat_status
+    mock_managed_service,
+    mock_bloodhound_api,
+    monkeypatch,
+    failure_type,
+    heartbeat_status,
 ):
     service = mock_managed_service
     state = mock_bloodhound_api.app.state
@@ -4922,8 +4933,85 @@ def test_cloud_checks_heartbeat_before_sending_more_results_or_ending(
     assert not output.exists()
 
 
+@pytest.mark.parametrize("submission_error", [RuntimeError, BrokenProcessPool])
 @pytest.mark.parametrize(
-    ("heartbeat_status", "launch_failed"), [(200, False), (404, False), (200, True)]
+    "resolution", ["renewed", "claim-lost", "end-gone", "shutdown-deadline"]
+)
+def test_failed_start_retains_report_after_inconclusive_heartbeat(
+    managed_service, mock_bloodhound_api, monkeypatch, submission_error, resolution
+):
+    service = managed_service
+    service.jobs.cloud_job_runner = service.jobs._run_prepared_cloud_job
+    status = SchedulerStatus()
+    service.jobs.status = status
+    state = mock_bloodhound_api.app.state
+    job_id = state.collector_job_claim_response["id"]
+    state.collector_job_end_statuses = [503]
+    state.collector_job_heartbeat_statuses = [503]
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    monkeypatch.setattr(bloodhound_enterprise, "time", clock)
+
+    def fail_submit(*args, **kwargs):
+        clock.now = 299
+        raise submission_error("raw-provider-secret")
+
+    monkeypatch.setattr(service.worker.executor, "submit", fail_submit)
+    service._poll()
+
+    assert service.worker.job_running is service.worker.future is None
+    assert service.jobs._pending_cloud_failure == job_id
+    assert service.jobs._claim_unconfirmed
+    assert service.jobs.next_heartbeat_at == 331
+    assert status.snapshot()["occupied_slots"] == 1
+    assert state.managed_events == ["claim", "retrieve", "end", "heartbeat"]
+
+    # Before renewal is due, retain the report without sending or rediscovering.
+    service._poll()
+    assert service.jobs._pending_cloud_failure == job_id
+    assert state.managed_events == ["claim", "retrieve", "end", "heartbeat"]
+    assert len(state.collector_job_queue_requests) == 1
+    assert len(state.collector_job_claim_requests) == 1
+
+    if resolution == "shutdown-deadline":
+        # Reuse the existing bounded pending-reconciliation shutdown policy.
+        service.exit = True
+        assert service.jobs.drain_once(30) is not None
+        clock.now = service.jobs._drain_deadline
+        assert service.jobs.drain_once(30) is None
+        assert state.managed_events == ["claim", "retrieve", "end", "heartbeat"]
+    else:
+        clock.now = 331
+        state.collector_job_heartbeat_statuses = [
+            404 if resolution == "claim-lost" else 200
+        ]
+        state.collector_job_end_statuses = [404 if resolution == "end-gone" else 200]
+        service._poll()
+        expected = ["claim", "retrieve", "end", "heartbeat", "heartbeat"]
+        if resolution != "claim-lost":
+            expected.append("end")
+        assert state.managed_events == expected
+
+    failure = "Failed to start collector 'openhound-sample'"
+    if submission_error is BrokenProcessPool:
+        failure += ": worker pool was broken"
+    assert all(
+        request["body"] == {"outcome": "failed", "failure_message": failure}
+        for request in state.collector_job_end_requests
+    )
+    assert len(state.collector_job_start_requests) == 1
+    assert len(state.collector_job_queue_requests) == 1
+    assert state.managed_ingest_requests == []
+    assert service.jobs._pending_cloud_failure is None
+    assert service.jobs.next_heartbeat_at is None
+    assert not service.jobs._claim_unconfirmed
+    assert not service.jobs._claim_lost
+    assert status.snapshot()["occupied_slots"] == 0
+
+
+@pytest.mark.parametrize(
+    ("heartbeat_status", "launch_failed"),
+    [(200, False), (404, False), (200, True), (404, True)],
 )
 def test_cloud_end_retry_checks_for_due_heartbeat_before_sending(
     mock_managed_service,
@@ -4963,7 +5051,7 @@ def test_cloud_end_retry_checks_for_due_heartbeat_before_sending(
     if launch_failed:
         assert state.collector_job_end_requests[-1]["body"] == {
             "outcome": "failed",
-            "failure_message": "Failed to start collector 'openhound-faker'",
+            "failure_message": "Failed to start collector 'openhound-sample'",
         }
     assert service.worker.future is service.worker.job_running is None
     assert service.jobs.next_heartbeat_at is None
@@ -5192,9 +5280,10 @@ def test_upload_401_deadline_is_checked_before_refresh(
             digest = hmac.digest(
                 digest, self.headers["RequestDate"][:13].encode(), "sha256"
             )
-            assert self.headers["Signature"] == base64.b64encode(
-                hmac.digest(digest, body, "sha256")
-            ).decode()
+            assert (
+                self.headers["Signature"]
+                == base64.b64encode(hmac.digest(digest, body, "sha256")).decode()
+            )
             events.append("ingest")
             if first:
                 started.set()

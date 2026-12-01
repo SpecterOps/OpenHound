@@ -182,7 +182,7 @@ class BloodHoundEnterprise(BloodHound):
         self.token_id = credentials.token_id
         return True
 
-    def _send_collector_job_request(
+    def _send_cloud_collector_job_request(
         self,
         path: str,
         body: RequestBody,
@@ -355,7 +355,7 @@ class BloodHoundEnterprise(BloodHound):
         headers = {"Content-Type": content_type}
         if content_encoding is not None:
             headers["Content-Encoding"] = content_encoding
-        self._send_collector_job_request(
+        self._send_cloud_collector_job_request(
             path=f"/api/v2/collie-job-queue/{job_id}/ingest",
             body=data,
             extra_headers=headers,
