@@ -449,9 +449,6 @@ class CloudJobs:
 
     def _handle_completed_job(self, job_id: str) -> None:
         result, failure = self.worker.completed_result()
-        if result is None:
-            self.next_heartbeat_at = None
-            self._claim_unconfirmed = False
         if result is not None and result.output_path is not None:
             if not self._deliver_result(job_id, result):
                 return
