@@ -85,8 +85,8 @@ class Service:
             self.status.draining = True
         logger.warning(f"Received signal {sig}, shutting down gracefully.")
 
-    def _poll(self) -> None:
-        self.jobs.poll(self.interval)
+    def _poll(self) -> float | None:
+        return self.jobs.poll(self.interval)
 
     def _shutdown(self, *, after_poll: bool = False) -> None:
         """Stop discovery and let the job handler decide when draining is done."""
@@ -121,13 +121,15 @@ class Service:
             if self.status is not None:
                 self.status.start()
             while not self._stopping:
-                self._poll()
+                delay = self._poll()
                 if self._stopping:
                     after_poll = True
                     break
+                if delay is None:
+                    delay = self.interval
                 if self.status is None:
-                    time.sleep(self.interval)
+                    time.sleep(delay)
                 else:
-                    self.status.wait_for_shutdown(self.interval)
+                    self.status.wait_for_shutdown(delay)
         finally:
             self._shutdown(after_poll=after_poll)
