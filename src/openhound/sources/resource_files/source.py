@@ -2,9 +2,9 @@ from collections.abc import Generator
 from pathlib import Path
 
 import dlt
-from dlt.extract import DltResource
 from dlt.common.json import json
 from dlt.common.libs.pyarrow import is_arrow_item
+from dlt.extract import DltResource
 from dlt.sources.filesystem import filesystem, read_jsonl, read_parquet
 
 from openhound.core.configuration import FileFormat, ReaderSettings, TableFormat
@@ -59,11 +59,13 @@ def resource_files(
         )
 
     def restore_json(reader, table_name):
-        columns = dataset.schema.tables[table_name]["columns"]
+        columns = dataset.schema.tables.get(table_name, {}).get("columns", {})
         json_columns = [
             name for name, column in columns.items() if column["data_type"] == "json"
         ]
         reader.apply_hints(columns=columns)
+        if not json_columns:
+            return reader
         return reader.add_map(lambda items: _decode_json_columns(items, json_columns))
 
     if not settings.use_dataset:
@@ -83,7 +85,10 @@ def resource_files(
 
     else:
         for resource_name, table_name in resources.items():
-            yield restore_json(dlt.resource(
-                dataset[table_name].iter_arrow(chunk_size=settings.chunksize),
-                name=resource_name,
-            ), table_name)
+            yield restore_json(
+                dlt.resource(
+                    dataset[table_name].iter_arrow(chunk_size=settings.chunksize),
+                    name=resource_name,
+                ),
+                table_name,
+            )
