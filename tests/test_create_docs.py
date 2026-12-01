@@ -1,10 +1,13 @@
 from types import SimpleNamespace
+from typing import ClassVar
+
+import pytest
 
 from openhound.cli import create
 
 
 class DummyDocs:
-    calls = []
+    calls: ClassVar[list[tuple]] = []
 
     def __init__(
         self,
@@ -26,29 +29,39 @@ class DummyDocs:
         self.__class__.calls.append((self.name, self.base_docs_dir, output_path))
 
 
-def test_generate_docs_uses_extension_subdirectory_for_single_extension(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "names",
+    [("sample",), ("sample", "other")],
+    ids=["single-extension-in-base", "multiple-extensions-isolated"],
+)
+def test_generate_docs_routes_extensions_without_overwriting_each_other(
+    tmp_path, monkeypatch, names
 ):
     class DummyGraphResourceDecorator:
         def __init__(self):
             self.collectors = {
-                "faker": SimpleNamespace(
+                name: SimpleNamespace(
                     assets=[],
                     sources=[],
                     resources=[],
                     transformers=[],
                 )
+                for name in names
             }
 
-    dummy_ext = SimpleNamespace(
-        name="faker",
-        module="openhound_faker.main",
-        dist=SimpleNamespace(name="openhound-faker"),
-    )
+    extensions = [
+        SimpleNamespace(
+            name=name,
+            module=f"openhound_{name}.main",
+            dist=SimpleNamespace(name=f"openhound-{name}"),
+        )
+        for name in names
+    ]
 
-    monkeypatch.setattr(create, "entry_points", lambda group: [dummy_ext])
+    monkeypatch.setattr(create, "entry_points", lambda group: extensions)
 
     import griffe
+
     import openhound.docs.pipeline as pipeline_module
 
     monkeypatch.setattr(griffe, "load_extensions", lambda ext: ext)
@@ -64,5 +77,11 @@ def test_generate_docs_uses_extension_subdirectory_for_single_extension(
     create.generate_docs(tmp_path)
 
     assert DummyDocs.calls == [
-        ("faker", tmp_path, tmp_path / "sources" / "faker")
+        (
+            name,
+            tmp_path,
+            tmp_path if len(names) == 1 else tmp_path / "sources" / name,
+        )
+        for name in names
     ]
+    assert len({output for _, _, output in DummyDocs.calls}) == len(names)

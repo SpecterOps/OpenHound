@@ -1,8 +1,6 @@
 name: Run tests
 on:
   pull_request:
-    branches:
-      - main
   workflow_dispatch:
   workflow_call:
 permissions:
@@ -32,65 +30,15 @@ jobs:
       - name: Install dependencies
         run: |
           uv pip install --python .venv -e ".[all]" --group dev
-      - name: Run AWS Secrets Manager tests
-        run: |
-          .venv/bin/pytest tests/test_aws_secrets_manager.py -v
-      - name: Run managed configuration and credential handoff tests
-        run: |
-          .venv/bin/pytest tests/test_managed_configuration.py tests/test_managed_credentials.py -v
-      - name: Run log handling tests
-        run: |
-          .venv/bin/pytest tests/test_log_handlers.py -v
-      - name: Run privilege zone selector sync tests
-        run: |
-          .venv/bin/pytest tests/test_pz_selector_sync.py -v
-      - name: Run saved searches sync tests
-        run: |
-          .venv/bin/pytest tests/test_saved_searches_sync.py -v
-      - name: Run extension validation tests
-        run: |
-          .venv/bin/pytest tests/test_extensions_format.py -v
-      - name: Run BHE version boundary tests
-        run: |
-          .venv/bin/pytest tests/test_bhe_version.py -v
-      - name: Run BHE job scheduling test
-        run: |
-          .venv/bin/pytest -v \
-            tests/test_bhe_job_scheduling.py \
-            tests/test_scheduler_status.py \
-            tests/test_scheduler_start.py \
-            tests/test_scheduler_dataflow.py \
-            tests/test_collector_job_ingest.py
-      - name: Run preprocess lookup generation tests
-        run: |
-          .venv/bin/pytest tests/test_preproc.py -v
-
-      - name: Run pipeline retry and recovery tests
-        run: |
-          .venv/bin/pytest tests/test_pipeline_retry.py tests/test_pipeline_recovery.py tests/test_saved_runs.py tests/test_upload_package.py -v
-
-      - name: Run DuckDB lookup exception handling tests
-        run: |
-          .venv/bin/pytest tests/test_lookup.py -v
-
-      - name: Run collection inventory tests
-        run: |
-          .venv/bin/pytest tests/test_collection_inventory.py -v
-
-      - name: Run DLT Pydantic exception handling (override) test
-        run: |
-          .venv/bin/pytest tests/test_dlt_pydantic_override.py -v
-
-      - name: Run tests for our custom implemenation of AsyncRESTClient
-        run: |
-          .venv/bin/pytest tests/rest_client -v
-
       - name: Set up Helm
         uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:
           version: v4.0.0
 
-      - name: Validate Helm persistence configuration
+      - name: Lint Helm persistence configuration
         run: |
           helm lint deployments/helm/openhound -f deployments/helm/values.example.yaml --strict
-          .venv/bin/pytest tests/test_helm_persistence.py -v
+
+      - name: Run complete test suite
+        run: |
+          .venv/bin/pytest tests/ -v -ra --durations=10
