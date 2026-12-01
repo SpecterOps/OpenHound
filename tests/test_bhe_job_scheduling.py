@@ -4294,12 +4294,13 @@ def test_cloud_worker_failure_ends_job_failed(
     ("end_statuses", "heartbeat_statuses", "crosses_deadline", "expected_requests"),
     [
         ([200], [], True, ["end"]),
-        ([500, 404], [], True, ["end", "end"]),
-        ([500, 200], [], True, ["end", "end"]),
+        ([500, 404], [200], True, ["end", "heartbeat", "end"]),
+        ([500, 200], [200], True, ["end", "heartbeat", "end"]),
         ([500, 200], [], False, ["end", "end"]),
         ([404], [], True, ["end"]),
+        ([500], [404], True, ["end", "heartbeat"]),
     ],
-    ids=["accepted", "claim-lost", "not-renewed", "not-due", "end-not-found"],
+    ids=["accepted", "end-lost", "renewed", "not-due", "end-not-found", "heartbeat-lost"],
 )
 def test_cloud_reports_worker_crash_synchronously(
     mock_managed_service,
@@ -4394,14 +4395,129 @@ def test_shutdown_retries_unconfirmed_worker_failure(
     assert service.worker.done
     assert service.worker.job_running == job_id
 
-    assert service.jobs.next_heartbeat_at is None
+    assert service.jobs.next_heartbeat_at == 300
     clock.now = 1200
     service._shutdown()
 
-    assert state.managed_events == ["end"] * (max_attempts + 1)
+    assert state.managed_events == ["end"] * max_attempts + ["heartbeat", "end"]
     assert state.collector_job_end_requests == [state.collector_job_end_requests[0]] * (
         max_attempts + 1
     )
+    assert service.jobs.next_heartbeat_at is None
+
+
+@pytest.mark.parametrize("failure_type", [RuntimeError, BrokenProcessPool])
+@pytest.mark.parametrize("heartbeat_status", [200, 404])
+def test_worker_failure_checks_due_claim_before_end(
+    mock_managed_service, mock_bloodhound_api, monkeypatch, failure_type, heartbeat_status
+):
+    service = mock_managed_service
+    state = mock_bloodhound_api.app.state
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    monkeypatch.setattr(bloodhound_enterprise, "time", clock)
+    service.jobs.run_claimed_job("collector-job-123", {}, {})
+    service.worker.future.set_exception(failure_type("worker failed"))
+    state.collector_job_heartbeat_statuses = [heartbeat_status]
+    cancellations = []
+    abort = service.worker.abort
+
+    def cancel():
+        cancellations.append(True)
+        abort()
+
+    monkeypatch.setattr(service.worker, "abort", cancel)
+    clock.now = 300
+    service._poll()
+
+    assert state.managed_events == (
+        ["heartbeat", "end"] if heartbeat_status == 200 else ["heartbeat"]
+    )
+    assert cancellations == ([] if heartbeat_status == 200 else [True])
+    if heartbeat_status == 200:
+        assert state.collector_job_end_requests[0]["body"]["outcome"] == "failed"
+    assert service.worker.job_running is None
+    assert service.jobs.next_heartbeat_at is None
+
+
+@pytest.mark.parametrize("heartbeat_status", [200, 404])
+def test_worker_failure_retains_inconclusive_claim_check(
+    mock_managed_service, mock_bloodhound_api, monkeypatch, heartbeat_status
+):
+    service = mock_managed_service
+    state = mock_bloodhound_api.app.state
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    monkeypatch.setattr(bloodhound_enterprise, "time", clock)
+    service.jobs.run_claimed_job("collector-job-123", {}, {})
+    state.collector_job_heartbeat_statuses = [503, heartbeat_status]
+    clock.now = 300
+    service._poll()
+    assert service.jobs._claim_unconfirmed
+    service.worker.future.set_exception(RuntimeError("worker failed"))
+    refreshes = []
+
+    def refresh():
+        refreshes.append(True)
+        return BHECredentials("new-key", "new-id")
+
+    service.client._credential_refresh = refresh
+    state.collector_job_end_statuses = [401, 200]
+    service._poll()
+    assert state.managed_events == ["heartbeat"]
+    assert service.jobs._claim_unconfirmed
+    assert service.jobs.next_heartbeat_at == 330
+    assert not refreshes
+    assert service.worker.job_running == "collector-job-123"
+
+    clock.now = 330
+    service._poll()
+    assert state.managed_events == (
+        ["heartbeat", "heartbeat", "end", "end"]
+        if heartbeat_status == 200
+        else ["heartbeat", "heartbeat"]
+    )
+    assert refreshes == ([True] if heartbeat_status == 200 else [])
+    assert service.worker.job_running is None
+    assert service.jobs.next_heartbeat_at is None
+
+
+@pytest.mark.parametrize("heartbeat_status", [200, 404])
+def test_worker_failure_checks_due_claim_before_end_authentication_replay(
+    mock_managed_service, mock_bloodhound_api, monkeypatch, heartbeat_status
+):
+    service = mock_managed_service
+    state = mock_bloodhound_api.app.state
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    monkeypatch.setattr(bloodhound_enterprise, "time", clock)
+    service.jobs.run_claimed_job("collector-job-123", {}, {})
+    service.worker.future.set_exception(BrokenProcessPool("worker failed"))
+    state.collector_job_end_statuses = [401, 200]
+    state.collector_job_heartbeat_statuses = [heartbeat_status]
+    send = requests.request
+
+    def send_request(method, url, **kwargs):
+        response = send(method, url, **kwargs)
+        if url.endswith("/end"):
+            clock.now = 300
+        return response
+
+    def refresh():
+        state.managed_events.append("refresh")
+        return BHECredentials("new-key", "new-id")
+
+    monkeypatch.setattr(requests, "request", send_request)
+    service.client._credential_refresh = refresh
+    clock.now = 299
+    service._poll()
+
+    assert state.managed_events == (
+        ["end", "heartbeat", "refresh", "end"]
+        if heartbeat_status == 200
+        else ["end", "heartbeat"]
+    )
+    assert service.worker.job_running is None
     assert service.jobs.next_heartbeat_at is None
 
 

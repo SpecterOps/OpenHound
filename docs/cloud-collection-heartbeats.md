@@ -26,8 +26,9 @@ Heartbeats never overlap an in-flight `/end`.
 Heartbeat and delivery policy belong to the Cloud Collection handler. On claim
 loss it calls the existing collection worker's `abort()` API. Worker startup,
 exit detection, process-pool behavior, descendant cleanup, and collection storage
-are unchanged. When the worker reports a collection failure, the handler stops
-renewing while reporting that failure.
+are unchanged. A collection failure retains its heartbeat deadline and claim
+confirmation state until `/end` succeeds or claim loss is handled, including
+while failure reporting retries during graceful shutdown.
 
 This change does not add worker process-tree supervision, require saved runs,
 or provide recovery across OpenHound instances. Standard Collection is unchanged.
