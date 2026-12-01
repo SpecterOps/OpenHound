@@ -8,6 +8,7 @@ import socket
 import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -66,7 +67,34 @@ SUPPORT_BUNDLE_READ_TIMEOUT_SECONDS = 120
 
 T = TypeVar("T")
 type RequestBody = bytes | BinaryIO | None
-type CollectorJobRequest = Callable[[RequestBody], object]
+
+
+@dataclass(frozen=True)
+class CollectorJobRequest:
+    """One upload attempt with its own immutable credential snapshot."""
+
+    client: BloodHound = field(repr=False)
+    path: str
+    timeout: tuple[float, float]
+    extra_headers: dict[str, str] | None = None
+
+    @property
+    def credentials(self) -> tuple[str, str]:
+        return self.client.token_key, self.client.token_id
+
+    def __call__(
+        self, body: RequestBody, *, before_send: Callable[[], None] | None = None
+    ) -> object:
+        return self.client.request(
+            "POST",
+            self.path,
+            body=body,
+            extra_headers=self.extra_headers,
+            timeout=self.timeout,
+            before_send=before_send,
+        )
+
+
 type CollectorJobRequestRunner = Callable[
     [Callable[[], CollectorJobRequest], RequestBody], None
 ]
@@ -112,19 +140,16 @@ class BloodHoundEnterprise(BloodHound):
             timeout=timeout,
         )
 
-        def attempt():
-            if before_attempt is not None:
-                before_attempt()
-            return send()
-
-        return self._request_with_credential_refresh(attempt, body, before_attempt)
+        return self._request_with_credential_refresh(send, body, before_attempt)
 
     def _request_with_credential_refresh(
         self,
         send: Callable[[], T],
         body: RequestBody,
-        before_refresh: Callable[[], None] | None = None,
+        before_attempt: Callable[[], None] | None = None,
     ) -> T:
+        if before_attempt is not None:
+            before_attempt()
         position = (
             body.tell() if body is not None and not isinstance(body, bytes) else None
         )
@@ -137,10 +162,12 @@ class BloodHoundEnterprise(BloodHound):
 
         if body is not None and not isinstance(body, bytes) and position is not None:
             body.seek(position)
-        if before_refresh is not None:
-            before_refresh()
+        if before_attempt is not None:
+            before_attempt()
         if credentials == (self.token_key, self.token_id):
             self.refresh_credentials()
+        if before_attempt is not None:
+            before_attempt()
         return send()
 
     def refresh_credentials(self) -> bool:
@@ -177,10 +204,9 @@ class BloodHoundEnterprise(BloodHound):
         def prepare_attempt() -> CollectorJobRequest:
             # Take a credential snapshot after the scheduler's pre-request check.
             client = BloodHound(self.token_key, self.token_id, self.base_uri)
-            return partial(
-                client.request,
-                "POST",
-                path,
+            return CollectorJobRequest(
+                client=client,
+                path=path,
                 extra_headers=extra_headers,
                 timeout=timeout,
             )

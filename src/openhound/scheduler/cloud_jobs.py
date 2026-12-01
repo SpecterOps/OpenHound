@@ -469,28 +469,10 @@ class CloudJobs:
             self.status.transition(job_id, "uploading")
 
         def upload(data: BinaryIO) -> None:
-            position = data.tell()
-            credentials = (self.client.token_key, self.client.token_id)
-            for attempt in range(2):
-                self._check_claim_before_request(job_id)
-                try:
-                    self.client.upload_cloud_collector_job_data(
-                        job_id, data, run_attempt=self._upload_runner(job_id)
-                    )
-                    return
-                except BloodHoundHTTPError as error:
-                    if error.code != 401 or attempt:
-                        raise
-                    # The response may have won the wait at the heartbeat deadline.
-                    # Authorize refresh only after resolving a due claim check.
-                    self._check_claim_before_request(job_id)
-                    if credentials != (self.client.token_key, self.client.token_id):
-                        # The due heartbeat already refreshed this identity.
-                        data.seek(position)
-                        continue
-                    if not self.client.refresh_credentials():
-                        raise
-                    data.seek(position)
+            self._check_claim_before_request(job_id)
+            self.client.upload_cloud_collector_job_data(
+                job_id, data, run_attempt=self._upload_runner(job_id)
+            )
 
         try:
             delivered = result.deliver_staged_files(upload)
@@ -573,11 +555,41 @@ class CloudJobs:
         prepare_attempt: Callable[[], CollectorJobRequest],
         body: RequestBody,
     ) -> None:
-        # Check again before a credential-refresh replay.
-        self._check_claim_before_request(job_id)
-        with _upload_request(prepare_attempt(), body) as finished:
-            while not finished(self._heartbeat_delay(HEARTBEAT_INTERVAL)):
-                self._renew_claim_if_due(job_id)
+        position = (
+            body.tell() if body is not None and not isinstance(body, bytes) else None
+        )
+        for attempt in range(2):
+            self._check_claim_before_request(job_id)
+            request = prepare_attempt()
+            try:
+                with _upload_request(
+                    request,
+                    body,
+                    confirm_claim=partial(self._renew_claim_if_due, job_id),
+                ) as finished:
+                    while not finished(self._heartbeat_delay(HEARTBEAT_INTERVAL)):
+                        self._renew_claim_if_due(job_id)
+                return
+            except BloodHoundHTTPError as error:
+                if error.code != 401 or attempt:
+                    raise
+                # A due heartbeat may have already replaced the rejected credentials.
+                self._check_claim_before_request(job_id)
+                credentials = (
+                    self.client.token_key,
+                    self.client.token_id,
+                )
+                if (
+                    request.credentials == credentials
+                    and not self.client.refresh_credentials()
+                ):
+                    raise
+                if (
+                    body is not None
+                    and not isinstance(body, bytes)
+                    and position is not None
+                ):
+                    body.seek(position)
 
     def _abort_cloud_job(self, job_id: str) -> None:
         """Stop local work without reporting an outcome for a claim we no longer own."""
@@ -585,13 +597,18 @@ class CloudJobs:
             "Cloud Collection job %s claim lost; discarding local job.", job_id
         )
         self._claim_lost = True
-        self.worker.abort()
-        self._clear_active_job(job_id)
+        try:
+            self.worker.abort()
+        finally:
+            self._clear_active_job(job_id)
 
 
 @contextmanager
 def _upload_request(
-    send: CollectorJobRequest, body: RequestBody
+    send: CollectorJobRequest,
+    body: RequestBody,
+    *,
+    confirm_claim: Callable[[], bool],
 ) -> Iterator[Callable[[float], bool]]:
     """Run one upload attempt, joining it before the staged file can close."""
     if body is None or isinstance(body, bytes):
@@ -600,10 +617,10 @@ def _upload_request(
         # Reopen the staged file in the child so its offset and lifetime are local.
         source, position = Path(body.name), body.tell()
     context = multiprocessing.get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    with receiver, sender:
+    parent, child = context.Pipe()
+    with parent, child:
         process = context.Process(
-            target=_send_upload, args=(send, source, position, sender)
+            target=_send_upload, args=(send, source, position, child)
         )
         if hasattr(signal, "pthread_sigmask"):
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
@@ -614,14 +631,40 @@ def _upload_request(
         else:
             process.start()
         try:
-            sender.close()
-            yield lambda timeout: bool(wait([process.sentinel], timeout))
-            try:
-                outcome = receiver.recv()
-            except EOFError:
-                raise RuntimeError(
-                    "Cloud Collection upload exited without a response"
-                ) from None
+            child.close()
+            dispatch_pending = False
+            dispatched = False
+            outcome_received = False
+            outcome = None
+
+            def finished(timeout: float) -> bool:
+                nonlocal dispatch_pending, dispatched, outcome_received, outcome
+                if dispatch_pending and confirm_claim():
+                    parent.send(None)
+                    dispatch_pending = False
+                    dispatched = True
+                # A child awaiting authorization cannot send an outcome yet.
+                handles = [process.sentinel]
+                if not dispatch_pending and not dispatched:
+                    handles.append(parent)
+                ready = wait(handles, timeout)
+                if parent in ready:
+                    message = parent.recv()
+                    if message == "ready":
+                        dispatch_pending = True
+                        return False
+                    outcome, outcome_received = message, True
+                    return True
+                return process.sentinel in ready
+
+            yield finished
+            if not outcome_received:
+                try:
+                    outcome = parent.recv()
+                except EOFError:
+                    raise RuntimeError(
+                        "Cloud Collection upload exited without a response"
+                    ) from None
         except BaseException:
             process.kill()
             raise
@@ -644,27 +687,32 @@ def _send_upload(
     send: CollectorJobRequest,
     body: bytes | Path | None,
     position: int,
-    sender: Connection,
+    connection: Connection,
 ) -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     if hasattr(signal, "pthread_sigmask"):
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
     # Forward only status or error type, never response content or credentials.
-    with sender:
+    with connection:
+
+        def before_send() -> None:
+            connection.send("ready")
+            connection.recv()
+
         try:
             if isinstance(body, Path):
                 with body.open("rb") as stream:
                     stream.seek(position)
-                    send(stream)
+                    send(stream, before_send=before_send)
             else:
-                send(body)
+                send(body, before_send=before_send)
         except BloodHoundHTTPError as error:
-            sender.send(error.code)
+            connection.send(error.code)
         except requests.Timeout:
-            sender.send("timeout")
+            connection.send("timeout")
         except requests.ConnectionError:
-            sender.send("connection")
+            connection.send("connection")
         except Exception:  # noqa: BLE001
-            sender.send("failed")
+            connection.send("failed")
         else:
-            sender.send(None)
+            connection.send(None)

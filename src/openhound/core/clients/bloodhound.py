@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from datetime import timedelta
 from typing import BinaryIO
 
@@ -173,6 +174,8 @@ class BloodHound(BloodHoundClient):
         body: bytes | BinaryIO | None = None,
         extra_headers: dict[str, str] | None = None,
         timeout: tuple[float, float] | None = None,
+        *,
+        before_send: Callable[[], None] | None = None,
     ):
         # HMAC Part 1
         digester = hmac.new(self.token_key.encode(), None, hashlib.sha256)
@@ -206,6 +209,8 @@ class BloodHound(BloodHoundClient):
             "Signature": sig,
             "Content-Type": "application/json",
         }
+        if before_send is not None:
+            before_send()
         return self._request(
             method=method,
             path=path,
