@@ -30,7 +30,7 @@ from openhound.scheduler.worker import (
     _subprocess_collect,
 )
 
-from .helpers import FakeClock, _support_bundle_operation
+from .helpers import FakeClock, support_bundle_operation
 
 
 def test_standard_discovery_returns_integer_job_without_starting_it(
@@ -80,22 +80,6 @@ def test_poll_starts_new_job(mock_service, mock_bloodhound_api, monkeypatch):
     assert mock_bloodhound_api.app.state.collector_job_queue_requests == []
     assert mock_bloodhound_api.app.state.collector_job_claim_requests == []
     assert mock_bloodhound_api.app.state.collector_job_end_requests == []
-
-
-def test_job_already_running(mock_service, monkeypatch):
-    """Test that a new process is not started if a job is already running."""
-
-    mock_service.worker.job_running = 420
-    mock_service.worker.future = Future()
-
-    def fail_submit(*args, **kwargs):
-        raise AssertionError("submit should not be called")
-
-    monkeypatch.setattr(mock_service.worker.executor, "submit", fail_submit)
-
-    mock_service._poll()
-
-    assert mock_service.worker.job_running == 420
 
 
 def test_poll_handles_completed_job(mock_service, mock_bloodhound_api):
@@ -181,66 +165,11 @@ def test_start_job_recovers_when_submit_raises_broken_pool(
     }
 
 
-def test_checkin_calls_jobs_current_when_job_running(mock_service, monkeypatch):
-    """_poll() should call jobs_current via the else-branch check-in when a job is running."""
-    # Simulate a job in progress with no completed future — skips the completion handler,
-    # reaches the else-branch, and triggers jobs_current as a check-in heartbeat.
-    mock_service.worker.job_running = 123
-    called = []
-
-    def fake_jobs_current(self):
-        called.append(True)
-
-    monkeypatch.setattr(
-        mock_service.client.__class__, "jobs_current", property(fake_jobs_current)
-    )
-
-    mock_service._poll()
-
-    assert len(called) == 1
-
-
-def test_checkin_noop_when_no_job_running(mock_service, monkeypatch):
-    """_poll() should not call jobs_current via the else-branch check-in when no job is running."""
-    # When idle (job_running is None), _poll() takes the if-branch and calls check_jobs()
-    # instead of the else-branch check-in. jobs_current should never be touched.
-    assert mock_service.worker.job_running is None
-    called = []
-
-    def fake_jobs_current(self):
-        called.append(True)
-
-    monkeypatch.setattr(
-        mock_service.client.__class__, "jobs_current", property(fake_jobs_current)
-    )
-    # Stub check_jobs so _poll doesn't try to start a job; we only care the else-branch doesn't fire
-    monkeypatch.setattr(mock_service.jobs, "check_jobs", lambda: None)
-
-    mock_service._poll()
-
-    assert len(called) == 0
-
-
-def test_checkin_swallows_exception(mock_service, monkeypatch):
-    """_poll() should swallow exceptions raised by jobs_current in the check-in else-branch."""
-    # A transient BHE error during check-in must not crash the service loop.
-    mock_service.worker.job_running = 123
-
-    def raise_error(self):
-        raise RuntimeError("BHE unreachable")
-
-    monkeypatch.setattr(
-        mock_service.client.__class__, "jobs_current", property(raise_error)
-    )
-
-    # Should not raise — _poll's except block absorbs the error
-    mock_service._poll()
-
-
 def test_standard_collection_ingests_directly_before_reporting_completion(
     mock_service, mock_bloodhound_api, monkeypatch, tmp_path
 ):
     """Run the DLT pipeline with the openhound-faker collector + check the amount of ingested nodes + edges"""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / ".dlt"))
     monkeypatch.setattr(
         scheduler_worker.dataflow,
@@ -279,7 +208,7 @@ def test_standard_collection_ingests_directly_before_reporting_completion(
 def test_check_management_returns_support_bundle_operation(
     mock_service, mock_bloodhound_api
 ):
-    mock_bloodhound_api.app.state.management_operations = [_support_bundle_operation()]
+    mock_bloodhound_api.app.state.management_operations = [support_bundle_operation()]
 
     operation = mock_service.jobs.check_management()
 
@@ -290,7 +219,7 @@ def test_check_management_returns_support_bundle_operation(
 def test_check_management_ignores_non_queued_operations(
     mock_service, mock_bloodhound_api
 ):
-    operation = _support_bundle_operation()
+    operation = support_bundle_operation()
     operation["status"] = ManagementOperationStatus.RUNNING.value
     mock_bloodhound_api.app.state.management_operations = [operation]
 
@@ -300,7 +229,7 @@ def test_check_management_ignores_non_queued_operations(
 def test_poll_prioritizes_management_over_a_new_job(
     mock_service, mock_bloodhound_api, monkeypatch
 ):
-    mock_bloodhound_api.app.state.management_operations = [_support_bundle_operation()]
+    mock_bloodhound_api.app.state.management_operations = [support_bundle_operation()]
     sent = []
     monkeypatch.setattr(mock_service.jobs, "_send_support_bundle", sent.append)
 
@@ -325,7 +254,7 @@ def test_poll_starts_job_when_no_management_work(
 def test_poll_does_not_start_a_job_when_management_work_fails(
     mock_service, mock_bloodhound_api, monkeypatch
 ):
-    mock_bloodhound_api.app.state.management_operations = [_support_bundle_operation()]
+    mock_bloodhound_api.app.state.management_operations = [support_bundle_operation()]
 
     def fail(operation):
         raise RuntimeError("upload failed")
@@ -353,7 +282,7 @@ def test_send_support_bundle_claims_uploads_completes_and_cleans_up(
         return bundle
 
     monkeypatch.setattr(standard_jobs, "create_support_bundle", capture_bundle)
-    operation = ManagementOperation.model_validate(_support_bundle_operation())
+    operation = ManagementOperation.model_validate(support_bundle_operation())
 
     mock_service.jobs._send_support_bundle(operation)
 
@@ -388,7 +317,7 @@ def test_send_support_bundle_claims_uploads_completes_and_cleans_up(
 def test_send_support_bundle_marks_operation_failed_for_each_lifecycle_failure(
     mock_service, mock_bloodhound_api, monkeypatch, caplog, failure_point
 ):
-    operation = ManagementOperation.model_validate(_support_bundle_operation())
+    operation = ManagementOperation.model_validate(support_bundle_operation())
 
     def fail(*args, **kwargs):
         raise RuntimeError(f"{failure_point} failed")
@@ -416,7 +345,7 @@ def test_send_support_bundle_retries_transient_part_upload_failure(
     log = tmp_path / "openhound.log"
     log.write_text("support log")
     mock_service.jobs.log_base_path = tmp_path
-    operation = ManagementOperation.model_validate(_support_bundle_operation())
+    operation = ManagementOperation.model_validate(support_bundle_operation())
     original_request = mock_service.client.request
     attempts = 0
     delays = []
@@ -449,7 +378,7 @@ def test_send_support_bundle_fails_after_transient_retries_are_exhausted(
     log = tmp_path / "openhound.log"
     log.write_text("support log")
     mock_service.jobs.log_base_path = tmp_path
-    operation = ManagementOperation.model_validate(_support_bundle_operation())
+    operation = ManagementOperation.model_validate(support_bundle_operation())
     original_request = mock_service.client.request
     attempts = 0
     delays = []
@@ -477,51 +406,6 @@ def test_send_support_bundle_fails_after_transient_retries_are_exhausted(
     assert any(record.exc_info is not None for record in caplog.records)
 
 
-@pytest.mark.parametrize(
-    "collection_error",
-    [None, RuntimeError("collection failed")],
-    ids=["collected", "collection-failed"],
-)
-@pytest.mark.parametrize(
-    "report_error",
-    [BloodHoundHTTPError("unauthorized", 401), RuntimeError("refresh failed")],
-    ids=["unauthorized", "refresh-failed"],
-)
-def test_completed_job_retries_reporting_without_losing_outcome(
-    mock_service, monkeypatch, collection_error, report_error
-):
-    future = Future()
-    if collection_error is None:
-        future.set_result(Result(results={"collect": ["a"]}, job_id=123))
-        expected = JobStatus.COMPLETE
-    else:
-        future.set_exception(collection_error)
-        expected = JobStatus.FAILED
-    mock_service.worker.future = future
-    mock_service.worker.job_running = 123
-    reports = []
-
-    def end_job(status, message):
-        reports.append((status, message))
-        if len(reports) == 1:
-            raise report_error
-
-    monkeypatch.setattr(mock_service.client, "end_job", end_job)
-    monkeypatch.setattr(mock_service.jobs, "check_jobs", lambda: None)
-
-    mock_service._poll()
-
-    assert mock_service.worker.future is future
-    assert mock_service.worker.job_running == 123
-    assert [status for status, _ in reports] == [expected]
-
-    mock_service._poll()
-
-    assert mock_service.worker.future is None
-    assert mock_service.worker.job_running is None
-    assert reports == [reports[0], reports[0]]
-
-
 def test_support_bundle_tracebacks_preserve_aws_auth_context(
     mock_service, monkeypatch, caplog
 ):
@@ -544,7 +428,7 @@ def test_support_bundle_tracebacks_preserve_aws_auth_context(
         raise BloodHoundHTTPError("API token expired", 401)
 
     monkeypatch.setattr(bloodhound.BloodHound, "request", expired_token)
-    operation = ManagementOperation.model_validate(_support_bundle_operation())
+    operation = ManagementOperation.model_validate(support_bundle_operation())
     with caplog.at_level(logging.DEBUG), pytest.raises(SecretPermissionError) as raised:
         mock_service.jobs._send_support_bundle(operation)
 

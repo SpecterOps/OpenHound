@@ -18,7 +18,7 @@ from openhound.scheduler.cloud_jobs import CloudJobProcessingError
 from openhound.scheduler.status import SchedulerStatus
 from openhound.scheduler.worker import Result
 
-from .helpers import FakeClock
+from ..helpers import FakeClock
 
 
 @pytest.mark.parametrize("pending", ["claim", "start", "failure"])
@@ -262,17 +262,8 @@ def test_shutdown_keeps_heartbeating_until_cloud_worker_finishes(
     assert service.worker.future is None
 
 
-@pytest.mark.parametrize(
-    "failure_phase", ["upload", "success_report", "failure_report"]
-)
-def test_cloud_shutdown_retries_completion_and_renews_claim(
-    mock_managed_service,
-    mock_bloodhound_api,
-    monkeypatch,
-    tmp_path,
-    caplog,
-    failure_phase,
-):
+@pytest.fixture
+def staged_completion(mock_managed_service, tmp_path):
     service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
@@ -287,34 +278,100 @@ def test_cloud_shutdown_retries_completion_and_renews_claim(
     service.worker.future = future
     service.interval = 300
     service.jobs.next_heartbeat_at = 300
+    return result, future
+
+
+def test_cloud_shutdown_retries_unacknowledged_staged_upload(
+    mock_managed_service, mock_bloodhound_api, staged_completion, monkeypatch, caplog
+):
+    service = mock_managed_service
+    result, future = staged_completion
+    job_id = result.job_id
+    state = mock_bloodhound_api.app.state
     clock = FakeClock()
     clock.install(monkeypatch)
     uploads = []
-    ends = []
+
+    def upload(job, data, **kwargs):
+        assert job == job_id
+        uploads.append((clock.now, data.read()))
+        if len(uploads) == 2:
+            raise requests.Timeout("sensitive-response-body")
+
+    def check_retry_state(now):
+        assert now == 300, "Expected a single wait before retrying the upload"
+        assert service.worker.future is future
+        assert service.worker.job_running == job_id
+        assert result.uploaded_files == 1, "The first upload was already acknowledged"
+        assert result.output_path.exists()
+        assert state.collector_job_end_requests == [], (
+            "Cannot report before upload completes"
+        )
+
+    clock.on_sleep = check_retry_state
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
+
+    service._shutdown()
+
+    assert uploads == [(0, b"file-0"), (0, b"file-1"), (300, b"file-1")]
+    assert state.managed_events == ["heartbeat", "end"]
+    assert state.collector_job_heartbeat_requests == [(job_id, b"")]
+    assert state.collector_job_end_requests == [
+        {"job_id": job_id, "body": {"outcome": "succeeded"}}
+    ]
+    assert state.job_ended is False
+    assert service.worker.future is service.worker.job_running is None
+    assert not result.output_path.exists()
+    assert "sensitive-response-body" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [ManagedJobOutcome.SUCCEEDED, ManagedJobOutcome.FAILED],
+    ids=["succeeded", "failed"],
+)
+def test_cloud_shutdown_retries_final_outcome_report_without_reuploading(
+    mock_managed_service,
+    mock_bloodhound_api,
+    staged_completion,
+    monkeypatch,
+    caplog,
+    outcome,
+):
+    service = mock_managed_service
+    result, future = staged_completion
+    job_id = result.job_id
+    state = mock_bloodhound_api.app.state
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    uploads = []
+    reports = []
     original_end = service.client.end_collector_job
 
     def upload(job, data, **kwargs):
         assert job == job_id
         uploads.append(data.read())
-        if len(uploads) == 2:
-            if failure_phase == "upload":
-                raise requests.Timeout("sensitive-response-body")
-            if failure_phase == "failure_report":
-                raise BloodHoundHTTPError("sensitive-response-body", 415)
+        if len(uploads) == 2 and outcome == ManagedJobOutcome.FAILED:
+            raise BloodHoundHTTPError("sensitive-response-body", 415)
 
-    def end(job, outcome, **kwargs):
-        ends.append(outcome)
-        if failure_phase != "upload" and len(ends) == 1:
+    def end(job, reported_outcome, *, failure_message, **kwargs):
+        reports.append((clock.now, job, reported_outcome, failure_message))
+        if len(reports) == 1:
             raise BloodHoundHTTPError("sensitive-response-body", 500)
-        return original_end(job, outcome, **kwargs)
+        return original_end(
+            job, reported_outcome, failure_message=failure_message, **kwargs
+        )
 
     def check_retry_state(now):
-        assert now == 300  # Only one retry delay should be needed.
+        assert now == 300, "Expected a single wait before retrying the report"
+        assert len(reports) == 1, "The initial report attempt must precede the retry"
         assert service.worker.future is future
         assert service.worker.job_running == job_id
-        assert result.uploaded_files == (2 if failure_phase == "success_report" else 1)
-        assert output.exists()
-        assert mock_bloodhound_api.app.state.collector_job_end_requests == []
+        assert result.uploaded_files == (
+            2 if outcome == ManagedJobOutcome.SUCCEEDED else 1
+        )
+        assert result.output_path.exists()
+        assert state.collector_job_end_requests == []
 
     clock.on_sleep = check_retry_state
     monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
@@ -322,27 +379,23 @@ def test_cloud_shutdown_retries_completion_and_renews_claim(
 
     service._shutdown()
 
-    expected_outcome = (
-        ManagedJobOutcome.FAILED
-        if failure_phase == "failure_report"
-        else ManagedJobOutcome.SUCCEEDED
-    )
-    assert uploads == [b"file-0", b"file-1"] + (
-        [b"file-1"] if failure_phase == "upload" else []
-    )
-    assert ends == [expected_outcome] * (1 if failure_phase == "upload" else 2)
-    body = {"outcome": expected_outcome.value}
-    if failure_phase == "failure_report":
-        body["failure_message"] = "Collector data upload rejected (HTTP 415)"
-    assert mock_bloodhound_api.app.state.collector_job_end_requests == [
-        {"job_id": job_id, "body": body}
+    body = {"outcome": outcome.value}
+    failure_message = None
+    if outcome == ManagedJobOutcome.FAILED:
+        failure_message = body["failure_message"] = (
+            "Collector data upload rejected (HTTP 415)"
+        )
+    assert reports == [
+        (0, job_id, outcome, failure_message),
+        (300, job_id, outcome, failure_message),
     ]
-    assert mock_bloodhound_api.app.state.collector_job_heartbeat_requests == [
-        (job_id, b"")
-    ]
-    assert mock_bloodhound_api.app.state.job_ended is False
+    assert uploads == [b"file-0", b"file-1"]
+    assert state.managed_events == ["heartbeat", "end"]
+    assert state.collector_job_heartbeat_requests == [(job_id, b"")]
+    assert state.collector_job_end_requests == [{"job_id": job_id, "body": body}]
+    assert state.job_ended is False
     assert service.worker.future is service.worker.job_running is None
-    assert not output.exists()
+    assert not result.output_path.exists()
     assert "sensitive-response-body" not in caplog.text
 
 
@@ -392,13 +445,15 @@ def test_sigint_preserves_upload_and_scheduler_owned_drain(
 
     def wait(handles, timeout):
         if not during_startup and not service.exit:
-            assert started.wait(10)
+            assert started.wait(10), "First upload never reached the HTTP server"
             os.kill(children[0], signal.SIGINT)
             signal.raise_signal(signal.SIGINT)
-            assert not original_wait(handles, timeout=0.1)
+            assert not original_wait(handles, timeout=0.1), (
+                "SIGINT must not terminate the in-flight upload"
+            )
             release.set()
         ready = original_wait(handles, timeout=10)
-        assert ready
+        assert ready, "Upload did not finish during shutdown"
         return ready
 
     previous_handler = signal.signal(signal.SIGINT, service._exit_handler)

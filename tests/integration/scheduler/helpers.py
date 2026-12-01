@@ -1,13 +1,10 @@
 import json
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 from openhound.scheduler import cloud_jobs
 from openhound.scheduler import service as scheduler_service
+from tests.bhe_job_data import DATA_ROOT
 
-DATA_ROOT = Path(__file__).resolve().parents[1] / "test_data"
-TEST_DATA_DIR = DATA_ROOT / "api" / "jobs"
-MANAGEMENT_DATA_DIR = DATA_ROOT / "api" / "management"
 CLAIMED_PARAMS = {"sources": {"source": {"random": {"node_count": 4}}}}
 COLLECTOR_SECRETS = {
     "sources": {
@@ -16,15 +13,9 @@ COLLECTOR_SECRETS = {
 }
 
 
-def load_json(filename: str) -> dict:
-    with open(TEST_DATA_DIR / filename, "r") as f:
-        return json.load(f)
-
-
-def _support_bundle_operation() -> dict:
-    return json.loads(
-        (MANAGEMENT_DATA_DIR / "management_available_with_operation.json").read_text()
-    )["data"][0]
+def support_bundle_operation() -> dict:
+    path = DATA_ROOT / "api" / "management" / "management_available_with_operation.json"
+    return json.loads(path.read_text())["data"][0]
 
 
 class FakeClock:

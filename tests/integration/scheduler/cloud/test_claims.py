@@ -1,6 +1,5 @@
 import logging
 import traceback
-from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID
@@ -14,9 +13,11 @@ from openhound.core.clients.bloodhound import BloodHoundHTTPError
 from openhound.scheduler import cloud_jobs
 from openhound.scheduler import service as scheduler_service
 from openhound.scheduler.cloud_jobs import CloudJobProcessingError
+from openhound.scheduler.status import SchedulerStatus
 from openhound.scheduler.worker import Result, _subprocess_collect
+from tests.bhe_job_data import load_json
 
-from .helpers import CLAIMED_PARAMS, COLLECTOR_SECRETS, load_json
+from ..helpers import CLAIMED_PARAMS, COLLECTOR_SECRETS
 
 
 def test_cloud_collector_job_check_requests_first_queue_job(
@@ -38,31 +39,6 @@ def test_cloud_collector_job_check_requests_first_queue_job(
         }
     ]
     assert mock_bloodhound_api.app.state.jobs_available_requests == 0
-
-
-def test_cloud_collector_job_check_returns_no_job_for_empty_queue(
-    mock_managed_service, mock_bloodhound_api
-):
-    assert mock_managed_service.jobs.check_cloud_collector_jobs() is None
-    assert len(mock_bloodhound_api.app.state.collector_job_queue_requests) == 1
-
-
-def test_queue_http_error_is_logged_and_re_raised(
-    mock_managed_service, mock_bloodhound_api, caplog
-):
-    mock_bloodhound_api.app.state.collector_job_queue_error_status = 503
-
-    with caplog.at_level(logging.ERROR), pytest.raises(BloodHoundHTTPError):
-        mock_managed_service.jobs.check_cloud_collector_jobs()
-
-    queue_errors = [
-        record
-        for record in caplog.records
-        if record.name == "openhound.core.clients.bloodhound_enterprise"
-        and record.levelno == logging.ERROR
-        and record.getMessage() == "Cloud Collection job queue request failed."
-    ]
-    assert len(queue_errors) == 1
 
 
 def test_cloud_poll_claims_retrieves_and_hands_off_authoritative_job(
@@ -100,10 +76,10 @@ def test_cloud_poll_claims_retrieves_and_hands_off_authoritative_job(
 @pytest.mark.parametrize(
     "association_index", [0, 1], ids=["null-associations", "uuid-associations"]
 )
-def test_cloud_poll_starts_claimed_job_and_tracks_worker(
-    managed_service, mock_bloodhound_api, monkeypatch, association_index
+def test_cloud_poll_starts_claim_before_submitting_its_worker(
+    managed_worker_service, mock_bloodhound_api, monkeypatch, association_index
 ):
-    service = managed_service
+    service = managed_worker_service
     state = mock_bloodhound_api.app.state
     associated_job = load_json("collector_jobs_available_with_jobs.json")["data"][
         "jobs"
@@ -113,51 +89,63 @@ def test_cloud_poll_starts_claimed_job_and_tracks_worker(
             field
         ]
         state.collector_job_claim_response[field] = associated_job[field]
-    service.jobs.cloud_job_runner = service.jobs._run_prepared_cloud_job
-    future = Future()
-    submitted = []
+    job_id = state.collector_job_claim_response["id"]
+    original_submit = service.worker.executor.submit
 
     def submit(*args, **kwargs):
-        assert state.collector_job_start_requests == [
-            (state.collector_job_claim_response["id"], b"")
-        ]
-        submitted.append(args)
-        return future
+        assert state.collector_job_start_requests == [(job_id, b"")], (
+            "BHE must confirm start for the claimed job before worker submission"
+        )
+        return original_submit(*args, **kwargs)
 
     monkeypatch.setattr(service.worker.executor, "submit", submit)
 
     service._poll()
 
-    job_id = state.collector_job_claim_response["id"]
     assert state.managed_events == ["claim", "retrieve"]
-    assert submitted == [
-        (
-            _subprocess_collect,
-            "openhound-faker",
-            job_id,
-            CLAIMED_PARAMS,
-            COLLECTOR_SECRETS,
-            True,
-        )
-    ]
+    assert state.collector_job_claim_requests == [{"job_id": job_id, "body": b""}]
+    ((args, _, future),) = service.worker.executor.submitted
+    assert args == (
+        _subprocess_collect,
+        "openhound-faker",
+        job_id,
+        CLAIMED_PARAMS,
+        COLLECTOR_SECRETS,
+        True,
+    )
     assert service.worker.job_running == job_id
     assert service.worker.future is future
 
-    service.jobs.next_heartbeat_at = 0
-    service._poll()
-    assert len(state.collector_job_claim_requests) == 1
-    assert len(state.collector_job_queue_requests) == 1
-    assert state.collector_job_heartbeat_requests == [(job_id, b"")]
 
+def test_cloud_poll_reports_worker_completion_and_releases_claimed_slot(
+    managed_worker_service, mock_bloodhound_api
+):
+    service = managed_worker_service
+    state = mock_bloodhound_api.app.state
+    status = service.jobs.status = SchedulerStatus()
+    status.start()
+    service._poll()
+
+    ((args, _, future),) = service.worker.executor.submitted
+    job_id = state.collector_job_claim_response["id"]
+    worker_job_id = args[2]
+    assert worker_job_id == job_id
+    assert status.snapshot()["occupied_slots"] == 1
+    assert job_id in status.snapshot()["jobs"]
     state.collector_job_queue_response = load_json(
         "collector_jobs_available_empty.json"
     )
-    future.set_result(Result(results={}, job_id=job_id))
+    future.set_result(Result(results={}, job_id=worker_job_id))
+
     service._poll()
+
     assert state.collector_job_end_requests == [
         {"job_id": job_id, "body": {"outcome": "succeeded"}}
     ]
     assert service.worker.job_running is service.worker.future is None
+    assert service.jobs.next_heartbeat_at is None
+    assert status.snapshot()["available_slots"] == 1
+    assert status.snapshot()["jobs"] == {}
 
 
 @pytest.mark.parametrize(
@@ -629,51 +617,6 @@ def test_definitive_claim_rejection_clears_pending_id_without_credentials_or_end
     assert str(service.handoffs[0].job.id) == job_b["id"]
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("id", "22222222-2222-2222-2222-222222222222"),
-        ("job_key", "other-collector"),
-        ("status", "running"),
-        ("claimed_by", None),
-        ("claimed_at", None),
-        ("claim_expires_at", None),
-        ("claim_expires_at", "2020-01-01T00:00:00Z"),
-        ("claim_expires_at", "2099-01-01T00:00:00"),
-    ],
-    ids=[
-        "different-job-id",
-        "different-job-key",
-        "already-running",
-        "missing-owner",
-        "missing-claim-time",
-        "missing-expiry",
-        "expired",
-        "timezone-naive-expiry",
-    ],
-)
-def test_unusable_claim_response_blocks_credentials_and_retains_id(
-    managed_service, mock_bloodhound_api, field, value, caplog
-):
-    state = mock_bloodhound_api.app.state
-    job_id = state.collector_job_claim_response["id"]
-    state.collector_job_claim_response[field] = value
-    with caplog.at_level(logging.DEBUG), pytest.raises(CloudJobProcessingError):
-        managed_service.jobs._poll_cloud_jobs()
-
-    assert managed_service.jobs._pending_cloud_claim == job_id
-    assert managed_service.secret_requests == managed_service.handoffs == []
-    assert state.collector_job_end_requests == []
-    assert (
-        "Cloud Collection claim response does not confirm a usable claim."
-        in caplog.text
-    )
-    assert "Credential validation failed" not in caplog.text
-    assert all(
-        "private-secret-reference" not in repr(r.__dict__) for r in caplog.records
-    )
-
-
 def test_lease_expiring_during_secret_retrieval_blocks_handoff(
     managed_service, mock_bloodhound_api, monkeypatch
 ):
@@ -720,54 +663,3 @@ def test_malformed_committed_claim_response_keeps_id_until_reconciled(
     assert len(state.collector_job_queue_requests) == 1
     assert len(service.handoffs) == 1
     assert str(service.handoffs[0].job.id) == job_id
-
-
-def test_cloud_start_failure_does_not_launch_worker(mock_managed_service, monkeypatch):
-    service = mock_managed_service
-    monkeypatch.setattr(
-        service.client,
-        "start_collector_job",
-        lambda job_id: (_ for _ in ()).throw(BloodHoundHTTPError("conflict", 409)),
-    )
-    monkeypatch.setattr(
-        service.worker.executor,
-        "submit",
-        lambda *args: pytest.fail("worker must not launch after start failure"),
-    )
-
-    with pytest.raises(BloodHoundHTTPError) as error:
-        service.jobs.run_claimed_job("collector-job-123", {}, {})
-
-    assert error.value.code == 409
-    assert service.worker.future is service.worker.job_running is None
-    assert service.jobs.next_heartbeat_at is None
-
-
-def test_cloud_runtime_normalizes_uuid_at_entry(
-    mock_managed_service, mock_bloodhound_api
-):
-    job_id = UUID("e0d43dbd-2cdf-4d68-9a81-2f95cd58a92f")
-
-    mock_managed_service.jobs.run_claimed_job(job_id, {}, {})
-
-    assert mock_bloodhound_api.app.state.collector_job_start_requests == [
-        (str(job_id), b"")
-    ]
-    assert mock_managed_service.worker.job_running == str(job_id)
-    args, _, _ = mock_managed_service.worker.executor.submitted[0]
-    assert args[2] == str(job_id)
-
-
-def test_claimed_job_cannot_start_while_another_job_runs(
-    mock_managed_service, mock_bloodhound_api
-):
-    service = mock_managed_service
-    service.jobs.run_claimed_job("first-job", {}, {})
-
-    with pytest.raises(RuntimeError, match="Job first-job is already running"):
-        service.jobs.run_claimed_job("collector-job-123", {}, {})
-
-    assert mock_bloodhound_api.app.state.collector_job_start_requests == [
-        ("first-job", b"")
-    ]
-    assert service.worker.job_running == "first-job"

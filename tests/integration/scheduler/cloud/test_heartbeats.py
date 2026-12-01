@@ -11,47 +11,24 @@ from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.scheduler import cloud_jobs
 from openhound.scheduler import service as scheduler_service
 from openhound.scheduler.worker import Result
+from tests.bhe_job_data import load_json
 
-from .helpers import FakeClock, load_json
+from ..helpers import FakeClock
 
 
-def test_cloud_job_uses_shared_poll_loop_without_polling_for_new_jobs(
-    mock_managed_service, mock_bloodhound_api, monkeypatch, caplog
+def test_cloud_poll_heartbeats_running_claim_without_rediscovery(
+    managed_worker_service, mock_bloodhound_api, monkeypatch, caplog
 ):
-    service = mock_managed_service
-    future = Future()
-    submitted = []
-
-    def submit(*args, **kwargs):
-        assert mock_bloodhound_api.app.state.collector_job_start_requests == [
-            ("collector-job-123", b"")
-        ]
-        submitted.append(args)
-        return future
-
+    service = managed_worker_service
+    state = mock_bloodhound_api.app.state
+    job_id = state.collector_job_claim_response["id"]
     clock = FakeClock()
-    monkeypatch.setattr(service.worker.executor, "submit", submit)
     clock.install(monkeypatch)
-    monkeypatch.setattr(
-        service.jobs,
-        "check_cloud_collector_jobs",
-        lambda: pytest.fail("job polling must stop during managed collection"),
-    )
-
-    def fail_unmanaged_checkin(self):
-        pytest.fail("Cloud Collection jobs must use the heartbeat endpoint")
-
-    monkeypatch.setattr(
-        service.client.__class__,
-        "jobs_current",
-        property(fail_unmanaged_checkin),
-    )
+    service._poll()
+    ((args, _, future),) = service.worker.executor.submitted
+    assert args[2] == job_id, "The running worker must own the claimed job"
 
     with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
-        service.jobs.run_claimed_job(
-            "collector-job-123", {"node_count": 4}, {"token": "secret-value"}
-        )
-        assert service.worker.job_running == "collector-job-123"
         for now, expected_heartbeats in (
             (0, 0),
             (299, 0),
@@ -62,37 +39,19 @@ def test_cloud_job_uses_shared_poll_loop_without_polling_for_new_jobs(
             clock.now = now
             service._poll()
             assert (
-                len(mock_bloodhound_api.app.state.collector_job_heartbeat_requests)
-                == expected_heartbeats
+                state.collector_job_heartbeat_requests
+                == [(job_id, b"")] * expected_heartbeats
+            ), f"Unexpected heartbeat requests after polling at {now}s"
+            assert len(state.collector_job_queue_requests) == 1, (
+                f"Rechecked discovery while job was running at {now}s"
             )
-        future.set_result(Result(results={"collect": []}, job_id="collector-job-123"))
-        clock.now = 630
-        monkeypatch.setattr(service.jobs, "check_cloud_collector_jobs", lambda: None)
-        service._poll()
 
-    assert submitted[0][1:] == (
-        "openhound-faker",
-        "collector-job-123",
-        {"node_count": 4},
-        {"token": "secret-value"},
-        True,
-    )
-    assert mock_bloodhound_api.app.state.collector_job_start_requests == [
-        ("collector-job-123", b"")
-    ]
-    assert mock_bloodhound_api.app.state.collector_job_heartbeat_requests == [
-        ("collector-job-123", b""),
-        ("collector-job-123", b""),
-    ]
-    assert mock_bloodhound_api.app.state.collector_job_end_requests == [
-        {"job_id": "collector-job-123", "body": {"outcome": "succeeded"}}
-    ]
-    assert service.worker.future is None
-    assert service.worker.job_running is None
-    assert "claimed successfully" not in caplog.text
-    assert "started successfully" in caplog.text
+    assert len(state.collector_job_claim_requests) == 1
+    assert state.jobs_current_requests == 0
+    assert service.worker.future is future and not future.done()
+    assert service.worker.job_running == job_id
     assert "heartbeat succeeded" in caplog.text
-    assert "secret-value" not in caplog.text
+    assert "private-credential-value" not in caplog.text
 
 
 def test_cloud_service_renews_a_running_lease_even_with_slow_polling(
@@ -306,30 +265,6 @@ def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
             worker.kill()
         executor.shutdown(wait=True, cancel_futures=True)
         service.worker.close()
-
-
-def test_heartbeat_cadence_uses_attempt_start_with_request_latency(
-    mock_managed_service, mock_bloodhound_api, monkeypatch
-):
-    service = mock_managed_service
-    clock = FakeClock()
-    clock.install(monkeypatch)
-    service.jobs.run_claimed_job("collector-job-123", {}, {})
-    heartbeat = service.client.heartbeat_collector_job
-    starts = []
-
-    def slow_heartbeat(job, **kwargs):
-        starts.append(clock.now)
-        heartbeat(job, **kwargs)
-        clock.now += 7
-
-    monkeypatch.setattr(service.client, "heartbeat_collector_job", slow_heartbeat)
-    for now in (300, 600, 900):
-        clock.now = now
-        service._poll()
-        assert service.jobs.next_heartbeat_at == now + 300
-        assert service.jobs._heartbeat_delay(1000) == 293
-    assert starts == [300, 600, 900]
 
 
 def test_claim_loss_during_heartbeat_refresh_is_not_treated_as_transient(

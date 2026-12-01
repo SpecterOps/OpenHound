@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
-from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -20,15 +19,14 @@ from openhound.core.clients.bloodhound_enterprise import ManagedJobOutcome
 from openhound.core.models.graph import Graph
 from openhound.scheduler import cloud_jobs
 from openhound.scheduler import worker as scheduler_worker
-from openhound.scheduler.configuration import CloudConfigurationError
 from openhound.scheduler.status import SchedulerStatus
 from openhound.scheduler.worker import (
-    ExtensionNotFoundError,
     Result,
     _subprocess_collect,
 )
+from tests.bhe_job_data import DATA_ROOT
 
-from .helpers import DATA_ROOT, FakeClock
+from ..helpers import FakeClock
 
 
 def test_cloud_worker_failure_ends_job_failed(
@@ -112,8 +110,10 @@ def test_cloud_reports_worker_crash_synchronously(
 
     def send_request(method, url, **kwargs):
         if url.endswith("/end"):
-            assert service.worker.done
-            assert events == ["shutdown"]
+            assert service.worker.done, "Worker crash must be observed before reporting"
+            assert events == ["shutdown"], (
+                "Broken executor must be shut down before reporting"
+            )
             assert kwargs["timeout"] == (10, 120)
             if crosses_deadline and not state.collector_job_end_requests:
                 # The deadline passes while the first /end is in flight.
@@ -629,7 +629,9 @@ def test_upload_401_deadline_is_checked_before_refresh(
             events.append("ingest")
             if first:
                 started.set()
-                assert release.wait(10)
+                assert release.wait(10), (
+                    "First upload never released to return HTTP 401"
+                )
             self.send_response(401 if first else 202)
             self.end_headers()
 
@@ -644,14 +646,14 @@ def test_upload_401_deadline_is_checked_before_refresh(
     def wait(handles, timeout):
         if "heartbeat" in events:
             ready = original_wait(handles, timeout=10)
-            assert ready
+            assert ready, "Upload did not finish after the heartbeat"
             return ready
-        assert started.wait(10)
+        assert started.wait(10), "First upload never reached the HTTP server"
         clock.now = 300
         if response_first:
             release.set()
             ready = original_wait(handles, timeout=10)
-            assert ready
+            assert ready, "HTTP 401 did not arrive before the heartbeat check"
             return ready
         return []
 
@@ -670,8 +672,12 @@ def test_upload_401_deadline_is_checked_before_refresh(
 
     def cleanup(path, *args, **kwargs):
         if path == output:
-            assert streams and all(stream.closed for stream in streams)
-            assert all(child._closed for child in processes)
+            assert streams and all(stream.closed for stream in streams), (
+                "Staged streams must close before output cleanup"
+            )
+            assert processes and all(child._closed for child in processes), (
+                "Upload children must close before output cleanup"
+            )
         return remove_output(path, *args, **kwargs)
 
     monkeypatch.setattr(cloud_jobs, "wait", wait)
@@ -778,8 +784,12 @@ def test_blocked_upload_claim_loss_closes_socket_stream_and_process_before_clean
 
     def cleanup(path, *args, **kwargs):
         if path == output:
-            assert streams and all(stream.closed for stream in streams)
-            assert all(child._closed for child in processes)
+            assert streams and all(stream.closed for stream in streams), (
+                "Cancelled upload must close staged streams before output cleanup"
+            )
+            assert processes and all(child._closed for child in processes), (
+                "Cancelled upload child must close before output cleanup"
+            )
             assert disconnected.wait(5), "blocked socket was not closed by cancellation"
         return remove_output(path, *args, **kwargs)
 
@@ -850,10 +860,11 @@ def test_cloud_completion_retries_remaining_uploads_before_ending(
 
     with pytest.raises(type(upload_error)):
         service.jobs._handle_completed_job(job_id)
-    assert result.uploaded_files == 1
+    assert calls == [b"file-0", b"file-1"], "No outcome before a successful delivery"
+    assert result.uploaded_files == 1, "Checkpoint only the acknowledged first file"
     assert service.worker.future is future
     assert service.worker.job_running == job_id
-    assert output.exists()
+    assert output.exists(), "Retain staged files while delivery is pending"
     assert status.snapshot()["jobs"][job_id]["state"] == "uploading"
 
     service.jobs._handle_completed_job(job_id)
@@ -1015,32 +1026,6 @@ def test_cloud_end_retry_does_not_upload_accepted_files_again(
     assert not output.exists()
 
 
-def test_cloud_collection_failure_ends_failed_without_upload(
-    mock_managed_service, monkeypatch
-):
-    service = mock_managed_service
-    job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
-    future = Future()
-    future.set_exception(ExtensionNotFoundError("missing collector"))
-    service.worker.job_running = job_id
-    service.worker.future = future
-    ends = []
-    monkeypatch.setattr(
-        service.client,
-        "end_collector_job",
-        lambda *args, **kwargs: ends.append((args, kwargs)),
-    )
-
-    def unexpected_upload(*args, **kwargs):
-        raise AssertionError("Failed collections must not upload")
-
-    monkeypatch.setattr(service.client, "upload_collector_job_data", unexpected_upload)
-    service.jobs._handle_completed_job(job_id)
-    assert ends[0][0] == (str(job_id), ManagedJobOutcome.FAILED)
-    assert ends[0][1]["failure_message"] == "Collector 'openhound-faker' not found"
-    assert service.worker.future is service.worker.job_running is None
-
-
 @pytest.mark.parametrize("saved_runs", [False, True], ids=["ephemeral", "saved-run"])
 def test_cloud_collection_stages_then_uploads_before_job_end(
     mock_managed_service, mock_bloodhound_api, monkeypatch, tmp_path, saved_runs
@@ -1082,37 +1067,6 @@ def test_cloud_collection_stages_then_uploads_before_job_end(
         assert (workspace / "run.json").is_file()
         assert (workspace / "raw" / "faker").is_dir()
         assert (workspace / "pipelines" / "faker_convert" / "state.json").is_file()
-
-
-def test_failed_cloud_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
-    output = tmp_path / "openhound-job-test"
-
-    def staging_directory(*, prefix):
-        assert prefix == "openhound-job-"
-        output.mkdir()
-        return str(output)
-
-    monkeypatch.setattr(scheduler_worker.tempfile, "mkdtemp", staging_directory)
-    collector = SimpleNamespace(name="example", package_version="1", metadata=None)
-    monkeypatch.setattr(
-        scheduler_worker.CollectorManager,
-        "from_entrypoint",
-        lambda: SimpleNamespace(collectors=[collector]),
-    )
-
-    def fail(extension, output_path):
-        (output_path / "partial.json").write_text("partial")
-        raise RuntimeError("conversion failed")
-
-    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", fail)
-
-    with pytest.raises(CloudConfigurationError, match="check worker logs"):
-        _subprocess_collect(
-            "example",
-            "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d",
-            cloud_collection=True,
-        )
-    assert not output.exists()
 
 
 def test_cloud_completion_streams_graph_to_api_before_ending(

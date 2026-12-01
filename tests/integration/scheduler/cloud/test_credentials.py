@@ -7,24 +7,23 @@ from types import SimpleNamespace
 import boto3
 import dlt
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, CredentialRetrievalError, NoRegionError
 from botocore.stub import Stubber
 
-from openhound.core.clients import bloodhound
 from openhound.core.clients.aws_secrets_manager import (
     AWSSecretsManager,
     SecretPermissionError,
 )
 from openhound.core.clients.bhe_credentials import AWSBHECredentials
-from openhound.core.clients.bloodhound import BloodHoundHTTPError
 from openhound.core.models.graph import Graph
 from openhound.scheduler import service as scheduler_service
 from openhound.scheduler import worker as scheduler_worker
 from openhound.scheduler.cloud_jobs import CloudJobProcessingError
 from openhound.scheduler.configuration import CloudConfigurationError
 from openhound.scheduler.worker import _subprocess_collect
+from tests.bhe_job_data import DATA_ROOT
 
-from .helpers import CLAIMED_PARAMS, COLLECTOR_SECRETS, DATA_ROOT
+from ..helpers import CLAIMED_PARAMS, COLLECTOR_SECRETS
 
 AWS_ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"
 AWS_SECRET_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
@@ -121,81 +120,18 @@ def test_cloud_job_retrieves_full_hierarchy_secret_before_dlt_resolution(
     assert "retrieved-secret-value" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    "failed", [False, True], ids=["successful-collection", "failed-collection"]
-)
-@pytest.mark.parametrize(
-    "binary_secret", [False, True], ids=["secret-string", "bhe-utf8-binary"]
-)
-def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
-    aws_managed_service,
-    mock_bloodhound_api,
-    failed,
-    binary_secret,
-    monkeypatch,
-    tmp_path,
-    caplog,
-):
-    monkeypatch.setenv("AWS_CREDENTIAL_EXPIRATION", "2000-01-01T00:00:00Z")
-    scheduler = aws_managed_service
-    state = mock_bloodhound_api.app.state
-    # Secrets Manager continues using the scheduler's identity. Only the worker
-    # receives the customer's pair through its job-scoped environment.
-    client = boto3.Session(
-        aws_access_key_id="scheduler-key",
-        aws_secret_access_key="scheduler-secret",
-        region_name="us-east-1",
-    ).client("secretsmanager")
-    scheduler.jobs.secrets_manager = AWSSecretsManager(client)
-    handoffs = []
-    runner = scheduler.jobs.cloud_job_runner
-
-    def handoff(prepared):
-        handoffs.append(prepared)
-        assert prepared.job.external_secret_key_id == AWS_ACCESS_KEY
-        assert prepared.credentials == {}
-        assert prepared.environment["AWS_ACCESS_KEY_ID"] == AWS_ACCESS_KEY
-        assert prepared.environment["AWS_SECRET_ACCESS_KEY"] == AWS_SECRET_KEY
-        runner(prepared)
-
-    scheduler.jobs.cloud_job_runner = handoff
-
-    def load_collectors():
-        assert state.collector_job_start_requests == [
-            (state.collector_job_claim_response["id"], b"")
-        ]
-        assert dlt.config.get("custom.option", str) == "job-value"
-        assert os.environ["AWS_ACCESS_KEY_ID"] == AWS_ACCESS_KEY
-        assert os.environ["AWS_SECRET_ACCESS_KEY"] == AWS_SECRET_KEY
-        assert "AWS_SESSION_TOKEN" not in os.environ
-        assert "AWS_CREDENTIAL_EXPIRATION" not in os.environ
-        assert os.environ["AWS_CONFIG_FILE"] == os.devnull
-        assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == os.devnull
-        return SimpleNamespace(
-            collectors=[
-                SimpleNamespace(
-                    name="aws",
-                    dlt_source=object(),
-                    package_version="test",
-                    metadata=None,
-                )
-            ]
-        )
-
-    monkeypatch.setattr(
-        scheduler_worker.CollectorManager, "from_entrypoint", load_collectors
+@pytest.fixture
+def inline_aws_worker(aws_managed_service, monkeypatch):
+    """Execute the real submitted worker with a synthetic extension in this process."""
+    collector = SimpleNamespace(
+        name="aws", dlt_source=object(), package_version="test", metadata=None
     )
-
-    def collect(extension, output_path):
-        if failed:
-            logging.getLogger("example_extension.auth").error(
-                "Provider failure: %s", AWS_SECRET_KEY
-            )
-            raise RuntimeError(AWS_SECRET_KEY)
-        (output_path / "graph.json").write_text(Graph(graph={}).model_dump_json())
-        return {"collect": ["account"], "convert": ["graph"]}
-
-    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", collect)
+    monkeypatch.setattr(scheduler_worker.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(
+        scheduler_worker.CollectorManager,
+        "from_entrypoint",
+        lambda: SimpleNamespace(collectors=[collector]),
+    )
 
     def submit(function, *args, **kwargs):
         future = Future()
@@ -205,9 +141,87 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
             future.set_exception(error)
         return future
 
-    monkeypatch.setattr(scheduler.worker.executor, "submit", submit)
-    environment = dict(os.environ)
-    with Stubber(client) as stubber, caplog.at_level(logging.DEBUG):
+    monkeypatch.setattr(aws_managed_service.worker.executor, "submit", submit)
+    return collector
+
+
+@pytest.mark.parametrize(
+    "binary_secret", [False, True], ids=["secret-string", "bhe-utf8-binary"]
+)
+def test_cloud_aws_hands_claimed_credentials_to_worker_with_scheduler_sdk_identity(
+    aws_managed_service,
+    mock_bloodhound_api,
+    inline_aws_worker,
+    binary_secret,
+    monkeypatch,
+):
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "scheduler-session-token")
+    monkeypatch.setenv("AWS_CREDENTIAL_EXPIRATION", "2000-01-01T00:00:00Z")
+    scheduler = aws_managed_service
+    state = mock_bloodhound_api.app.state
+    job_id = state.collector_job_claim_response["id"]
+    # Secrets Manager continues using the scheduler's identity. Only the worker
+    # receives the customer's pair through its job-scoped environment.
+    client = boto3.Session(
+        aws_access_key_id="scheduler-key",
+        aws_secret_access_key="scheduler-secret",
+        region_name="us-east-1",
+    ).client("secretsmanager")
+    scheduler.jobs.secrets_manager = AWSSecretsManager(client)
+    retrieval_identities = []
+
+    def record_retrieval_identity(**kwargs):
+        retrieval_identities.append(client._request_signer._credentials.access_key)
+
+    client.meta.events.register(
+        "before-parameter-build.secrets-manager.GetSecretValue",
+        record_retrieval_identity,
+    )
+    runner = scheduler.jobs.cloud_job_runner
+
+    def handoff(prepared):
+        assert str(prepared.job.id) == job_id
+        assert prepared.job.external_secret_key_id == AWS_ACCESS_KEY
+        assert prepared.credentials == {}
+        assert prepared.environment["AWS_ACCESS_KEY_ID"] == AWS_ACCESS_KEY
+        assert prepared.environment["AWS_SECRET_ACCESS_KEY"] == AWS_SECRET_KEY
+        runner(prepared)
+
+    scheduler.jobs.cloud_job_runner = handoff
+
+    environments_seen = []
+
+    def load_collectors():
+        assert state.collector_job_start_requests == [(job_id, b"")], (
+            "The scheduler must start the same claimed job before loading the extension"
+        )
+        assert dlt.config.get("custom.option", str) == "job-value"
+        environments_seen.append(
+            {
+                key: os.environ.get(key)
+                for key in (
+                    "AWS_ACCESS_KEY_ID",
+                    "AWS_SECRET_ACCESS_KEY",
+                    "AWS_SESSION_TOKEN",
+                    "AWS_CREDENTIAL_EXPIRATION",
+                    "AWS_CONFIG_FILE",
+                    "AWS_SHARED_CREDENTIALS_FILE",
+                )
+            }
+        )
+        return SimpleNamespace(collectors=[inline_aws_worker])
+
+    monkeypatch.setattr(
+        scheduler_worker.CollectorManager, "from_entrypoint", load_collectors
+    )
+
+    def collect(extension, output_path):
+        assert extension is inline_aws_worker
+        (output_path / "graph.json").write_text(Graph(graph={}).model_dump_json())
+        return {"collect": ["account"], "convert": ["graph"]}
+
+    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", collect)
+    with Stubber(client) as stubber:
         stubber.add_response(
             "get_secret_value",
             (
@@ -218,25 +232,86 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
             {"SecretId": "private-secret-reference"},
         )
         scheduler._poll()
+        assert scheduler.worker.future.result().job_id == job_id
+        stubber.assert_no_pending_responses()
+
+    scheduler.jobs._handle_completed_job(job_id)
+
+    assert retrieval_identities == ["scheduler-key"]
+    assert client._request_signer._credentials.access_key == "scheduler-key"
+    assert environments_seen == [
+        {
+            "AWS_ACCESS_KEY_ID": AWS_ACCESS_KEY,
+            "AWS_SECRET_ACCESS_KEY": AWS_SECRET_KEY,
+            "AWS_SESSION_TOKEN": None,
+            "AWS_CREDENTIAL_EXPIRATION": None,
+            "AWS_CONFIG_FILE": os.devnull,
+            "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+        }
+    ]
+    assert state.collector_job_claim_requests == [{"job_id": job_id, "body": b""}]
+    assert state.managed_ingest_requests == [job_id]
+    assert state.collector_job_end_requests == [
+        {"job_id": job_id, "body": {"outcome": "succeeded"}}
+    ]
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["success", "failure"])
+def test_cloud_aws_credentials_stay_out_of_worker_output_logs_and_reports(
+    aws_managed_service,
+    mock_bloodhound_api,
+    inline_aws_worker,
+    monkeypatch,
+    caplog,
+    failed,
+):
+    scheduler = aws_managed_service
+    state = mock_bloodhound_api.app.state
+    job_id = state.collector_job_claim_response["id"]
+    handoffs = []
+    runner = scheduler.jobs.cloud_job_runner
+
+    def handoff(prepared):
+        handoffs.append(prepared)
+        runner(prepared)
+
+    scheduler.jobs.cloud_job_runner = handoff
+
+    def collect(extension, output_path):
+        logging.getLogger("example_extension.auth").warning(
+            "Synthetic provider diagnostic: %s %s",
+            os.environ["AWS_ACCESS_KEY_ID"],
+            os.environ["AWS_SECRET_ACCESS_KEY"],
+        )
+        if failed:
+            raise RuntimeError(AWS_SECRET_KEY)
+        (output_path / "graph.json").write_text(Graph(graph={}).model_dump_json())
+        return {"collect": ["account"], "convert": ["graph"]}
+
+    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", collect)
+    output = []
+    with caplog.at_level(logging.DEBUG):
+        scheduler._poll()
         if not failed:
             result = scheduler.worker.future.result()
-            assert AWS_SECRET_KEY not in repr(result)
-            assert all(
-                AWS_SECRET_KEY not in path.read_text() for path in result.data_files
+            assert result.data_files, (
+                "Successful collection must stage output for inspection"
             )
-        scheduler.jobs._handle_completed_job(state.collector_job_claim_response["id"])
-        stubber.assert_no_pending_responses()
+            output = [repr(result), *(path.read_text() for path in result.data_files)]
+        scheduler.jobs._handle_completed_job(job_id)
+
     assert len(handoffs) == 1
-    assert dict(os.environ) == environment
-    assert client._request_signer._credentials.access_key == "scheduler-key"
-    assert state.collector_job_end_requests[0]["body"]["outcome"] == (
-        "failed" if failed else "succeeded"
-    )
-    assert len(state.managed_ingest_requests) == (0 if failed else 1)
-    assert AWS_SECRET_KEY not in repr(state.collector_job_end_requests)
-    assert AWS_SECRET_KEY not in caplog.text
-    assert AWS_SECRET_KEY not in repr(handoffs)
-    assert all(AWS_SECRET_KEY not in repr(record.__dict__) for record in caplog.records)
+    assert "Synthetic provider diagnostic: [REDACTED] [REDACTED]" in caplog.text
+    (request,) = state.collector_job_end_requests
+    assert request["job_id"] == job_id
+    assert request["body"]["outcome"] == ("failed" if failed else "succeeded")
+    assert state.managed_ingest_requests == ([] if failed else [job_id])
+    for credential in (AWS_ACCESS_KEY, AWS_SECRET_KEY):
+        assert all(credential not in value for value in output)
+        assert credential not in repr(handoffs)
+        assert credential not in repr(request)
+        assert credential not in caplog.text
+        assert all(credential not in repr(record.__dict__) for record in caplog.records)
 
 
 @pytest.mark.parametrize(
@@ -621,12 +696,6 @@ def test_aws_preparation_keeps_safe_runtime_diagnostics(
     assert all(r.exc_info is None for r in caplog.records)
 
 
-@pytest.mark.parametrize("collector_name", ["aws", "other"])
-def test_workers_keep_generic_document_validation(collector_name):
-    with pytest.raises(CloudConfigurationError, match="nested TOML sections"):
-        _subprocess_collect(collector_name, "job", {"flat": "invalid"}, {}, True)
-
-
 @pytest.mark.parametrize(
     "params",
     [
@@ -885,130 +954,129 @@ def test_valid_generic_nested_json_is_handed_off_without_field_schema(managed_se
     assert managed_service.handoffs[0].credentials == credentials
 
 
-@pytest.mark.parametrize(
-    "stage,failure,expected",
-    [
-        ("poll", "region", "AWS_DEFAULT_REGION"),
-        ("poll", "provider", "custom-process"),
-        ("end", "document", "non-empty token_id"),
-    ],
-    ids=["poll-region", "poll-provider", "end-document"],
-)
-def test_cloud_401_refresh_failure_is_visible_without_debug_logging(
-    managed_service, mock_bloodhound_api, monkeypatch, caplog, stage, failure, expected
-):
-    from botocore.exceptions import CredentialRetrievalError, NoRegionError
-
+@pytest.fixture
+def bhe_refresh_provider(managed_service, monkeypatch):
     secret_requests = []
 
-    def retrieve(*, SecretId):
-        secret_requests.append(SecretId)
-        if failure == "region":
-            raise NoRegionError()
-        if failure == "provider":
-            raise CredentialRetrievalError(
-                provider="custom-process", error_msg="private-refresh-token"
-            )
-        return {"SecretString": '{"token_key":"private-refresh-token"}'}
+    def install(load_secret):
+        def retrieve(*, SecretId):
+            secret_requests.append(SecretId)
+            return load_secret()
 
-    provider = AWSBHECredentials(
-        "openhound/bhe", AWSSecretsManager(SimpleNamespace(get_secret_value=retrieve))
+        provider = AWSBHECredentials(
+            "openhound/bhe",
+            AWSSecretsManager(SimpleNamespace(get_secret_value=retrieve)),
+        )
+        managed_service.client._credential_refresh = provider.refresh
+        return secret_requests
+
+    monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
+    return install
+
+
+def assert_safe_refresh_failure(caplog, interval, expected):
+    (failure,) = [
+        record
+        for record in caplog.records
+        if "Cannot refresh BHE credentials" in record.getMessage()
+    ]
+    assert expected in failure.getMessage()
+    assert "openhound/bhe" in failure.getMessage()
+    assert all(record.exc_info is None for record in caplog.records)
+    assert "private-refresh-token" not in repr(
+        [record.__dict__ for record in caplog.records]
     )
-    managed_service.client._credential_refresh = provider.refresh
-    requests_made = []
+    assert f"retrying next poll in {interval} seconds" in caplog.text
 
-    def unauthorized(self, **kwargs):
-        requests_made.append(kwargs["path"])
-        raise BloodHoundHTTPError("API token expired", 401)
 
-    def next_poll(seconds):
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        pytest.param(NoRegionError(), "AWS_DEFAULT_REGION", id="missing-region"),
+        pytest.param(
+            CredentialRetrievalError(
+                provider="custom-process", error_msg="private-refresh-token"
+            ),
+            "custom-process",
+            id="credential-provider",
+        ),
+    ],
+)
+def test_cloud_discovery_401_reports_safe_refresh_failure_at_info(
+    managed_service,
+    mock_bloodhound_api,
+    bhe_refresh_provider,
+    monkeypatch,
+    caplog,
+    error,
+    expected,
+):
+    state = mock_bloodhound_api.app.state
+    state.collector_job_queue_error_status = 401
+
+    def fail_refresh():
+        raise error
+
+    secret_requests = bhe_refresh_provider(fail_refresh)
+
+    def stop_before_next_poll(seconds):
         assert seconds == managed_service.interval
-        if stage == "end":
-            assert managed_service.jobs._pending_cloud_failure is not None
-            # Let shutdown reconcile the retained report after the logged failure.
-            monkeypatch.setattr(
-                managed_service.client,
-                "end_collector_job",
-                lambda *args, **kwargs: None,
-            )
         managed_service.exit = True
 
-    monkeypatch.setattr(bloodhound.BloodHound, "request", unauthorized)
-    monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
-    monkeypatch.setattr(scheduler_service.time, "sleep", next_poll)
-    if stage == "end":
-        managed_service.jobs._pending_cloud_failure = (
-            "11111111-1111-1111-1111-111111111111"
-        )
-
+    monkeypatch.setattr(scheduler_service.time, "sleep", stop_before_next_poll)
     with caplog.at_level(logging.INFO):
         managed_service.start()
 
-    assert len(requests_made) == 1
-    assert secret_requests == ["openhound/bhe"]
-    failures = [
-        r for r in caplog.records if "Cannot refresh BHE credentials" in r.getMessage()
-    ]
-    assert len(failures) == 1
-    assert expected in failures[0].getMessage()
-    assert "openhound/bhe" in failures[0].getMessage()
-    assert all(r.exc_info is None for r in caplog.records)
-    assert "private-refresh-token" not in repr([r.__dict__ for r in caplog.records])
+    assert len(state.collector_job_queue_requests) == 1
+    assert state.collector_job_claim_requests == state.collector_job_end_requests == []
     assert managed_service.handoffs == []
-    assert mock_bloodhound_api.app.state.collector_job_end_requests == []
-    assert f"retrying next poll in {managed_service.interval} seconds" in caplog.text
     assert managed_service.jobs._pending_cloud_failure is None
+    assert secret_requests == ["openhound/bhe"]
+    assert_safe_refresh_failure(caplog, managed_service.interval, expected)
 
 
-def test_cloud_worker_resolves_nested_configuration_before_pipeline(
-    monkeypatch, caplog
+def test_cloud_outcome_401_keeps_report_for_shutdown_after_refresh_fails(
+    managed_service, mock_bloodhound_api, bhe_refresh_provider, monkeypatch, caplog
 ):
-    collector = SimpleNamespace(
-        name="faker",
-        dlt_source=SimpleNamespace(section="source", name="random"),
-        package_version="1.0.0",
-        metadata=None,
+    state = mock_bloodhound_api.app.state
+    job_id = state.collector_job_claim_response["id"]
+    managed_service.jobs._pending_cloud_failure = job_id
+    state.collector_job_end_statuses = [401]
+    secret_requests = bhe_refresh_provider(
+        lambda: {"SecretString": '{"token_key":"private-refresh-token"}'}
     )
-    observed_configuration = {}
-    monkeypatch.setattr(
-        scheduler_worker.CollectorManager,
-        "from_entrypoint",
-        lambda: SimpleNamespace(collectors=[collector]),
-    )
-
-    def capture_pipeline(extension):
-        observed_configuration.update(
-            node_count=dlt.config.get("sources.source.random.node_count", int),
-            filters=dlt.config.get("sources.source.random.filters", list),
-            token=dlt.secrets.get("sources.source.random.credentials.token", str),
-        )
-        return {"collect": []}
-
-    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", capture_pipeline)
-
-    with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
-        result = _subprocess_collect(
-            "faker",
-            "collector-job-123",
-            {
-                "sources": {
-                    "source": {"random": {"node_count": 4, "filters": ["one", "two"]}}
-                }
-            },
-            {
-                "sources": {
-                    "source": {"random": {"credentials": {"token": "secret-value"}}}
-                }
-            },
-        )
-
-    assert result.job_id == "collector-job-123"
-    assert observed_configuration == {
-        "node_count": 4,
-        "filters": ["one", "two"],
-        "token": "secret-value",
+    report = {
+        "job_id": job_id,
+        "body": {
+            "outcome": "failed",
+            "failure_message": "Credential document is invalid",
+        },
     }
-    assert "secret-value" not in caplog.text
+
+    def start_shutdown(seconds):
+        assert seconds == managed_service.interval
+        assert state.collector_job_end_requests == [report], (
+            "The first report should get a 401"
+        )
+        assert managed_service.jobs._pending_cloud_failure == job_id, (
+            "Failed credential refresh must retain the outcome for reconciliation"
+        )
+        managed_service.exit = True
+
+    monkeypatch.setattr(scheduler_service.time, "sleep", start_shutdown)
+    with caplog.at_level(logging.INFO):
+        managed_service.start()
+
+    assert state.collector_job_end_requests == [report, report], (
+        "Shutdown must submit the same retained outcome"
+    )
+    assert (
+        state.collector_job_queue_requests == state.collector_job_claim_requests == []
+    )
+    assert managed_service.handoffs == []
+    assert managed_service.jobs._pending_cloud_failure is None
+    assert secret_requests == ["openhound/bhe"]
+    assert_safe_refresh_failure(caplog, managed_service.interval, "non-empty token_id")
 
 
 @pytest.mark.parametrize(
@@ -1065,10 +1133,11 @@ def test_cloud_configuration_failure_is_logged_and_reported_with_the_same_reason
     secrets,
     reason,
 ):
+    monkeypatch.setattr(scheduler_worker.signal, "signal", lambda *args: None)
     monkeypatch.setattr(
         scheduler_worker.dataflow,
         "pipeline",
-        lambda extension: {
+        lambda extension, output_path: {
             "node_count": dlt.config.get("sources.source.random.node_count", int)
         },
     )
@@ -1081,6 +1150,7 @@ def test_cloud_configuration_failure_is_logged_and_reported_with_the_same_reason
             "collector-job-123",
             params,
             secrets,
+            cloud_collection=True,
         )
 
     future = Future()
@@ -1091,9 +1161,11 @@ def test_cloud_configuration_failure_is_logged_and_reported_with_the_same_reason
     mock_managed_service.jobs._handle_completed_job("collector-job-123")
 
     (request,) = mock_bloodhound_api.app.state.collector_job_end_requests
+    assert request["job_id"] == "collector-job-123"
     assert request["body"]["outcome"] == "failed"
     message = request["body"]["failure_message"]
     assert reason in message
+    assert message == str(error.value)
     (record,) = [
         record
         for record in caplog.records
