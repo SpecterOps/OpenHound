@@ -61,6 +61,7 @@ def test_managed_scheduler_loads_aws_secret_before_starting_service(monkeypatch)
     assert started[0]["token_id"] == "aws-id"
     assert started[0]["collector_name"] == "collector"
     assert started[0]["interval"] == 45
+    assert started[0]["managed"] is True
     assert started[0]["credential_refresh"]() == BHECredentials(
         token_id="refreshed-id", token_key="refreshed-key"
     )
@@ -109,7 +110,7 @@ def test_unmanaged_scheduler_uses_dlt_secrets_without_credential_refresh(monkeyp
             "token_id": "dlt-id",
             "collector_name": "collector",
             "interval": 30,
-            "credential_refresh": None,
+            "managed": False,
         },
         "started",
     ]
