@@ -1,9 +1,11 @@
 import base64
 import gzip
 import hashlib
+import hmac
 import json
 import logging
 import os
+import signal
 import time
 import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -451,6 +453,12 @@ def make_service(mock_bloodhound_api, monkeypatch, request):
             cloud_collection=managed,
             status=status,
         )
+        if managed:
+            # Mock providers often close over test state and cannot be spawned.
+            # Real credential-process supervision is covered separately.
+            monkeypatch.setattr(
+                service.jobs, "_run_credential_refresh", lambda job, load: load()
+            )
         if status is not None:
             request.addfinalizer(service.worker.close)
         return service
@@ -4264,12 +4272,12 @@ def test_cloud_worker_failure_ends_job_failed(
     ("end_statuses", "heartbeat_statuses", "crosses_deadline", "expected_requests"),
     [
         ([200], [], True, ["end"]),
-        ([500], [404], True, ["end", "heartbeat"]),
-        ([500, 200], [200], True, ["end", "heartbeat", "end"]),
+        ([500, 404], [], True, ["end", "end"]),
+        ([500, 200], [], True, ["end", "end"]),
         ([500, 200], [], False, ["end", "end"]),
         ([404], [], True, ["end"]),
     ],
-    ids=["accepted", "claim-lost", "renewed", "not-due", "end-not-found"],
+    ids=["accepted", "claim-lost", "not-renewed", "not-due", "end-not-found"],
 )
 def test_cloud_reports_worker_crash_synchronously(
     mock_managed_service,
@@ -4377,14 +4385,123 @@ def test_shutdown_retries_unconfirmed_worker_failure(
     assert state.collector_job_queue_requests == []
     assert service.worker.future is service.worker.job_running is None
 
-    clock.now = service.jobs.next_heartbeat_at
+    assert service.jobs.next_heartbeat_at is None
+    clock.now = 1200
     service._shutdown()
 
-    assert state.managed_events == ["end"] * max_attempts + ["heartbeat", "end"]
+    assert state.managed_events == ["end"] * (max_attempts + 1)
     assert state.collector_job_end_requests == [state.collector_job_end_requests[0]] * (
         max_attempts + 1
     )
     assert service.jobs.next_heartbeat_at is None
+
+
+def test_heartbeat_cadence_uses_attempt_start_with_request_latency(
+    mock_managed_service, mock_bloodhound_api, monkeypatch
+):
+    service = mock_managed_service
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    service.jobs.run_claimed_job("collector-job-123", {}, {})
+    heartbeat = service.client.heartbeat_collector_job
+    starts = []
+
+    def slow_heartbeat(job, **kwargs):
+        starts.append(clock.now)
+        heartbeat(job, **kwargs)
+        clock.now += 7
+
+    monkeypatch.setattr(service.client, "heartbeat_collector_job", slow_heartbeat)
+    for now in (300, 600, 900):
+        clock.now = now
+        service._poll()
+        assert service.jobs.next_heartbeat_at == now + 300
+        assert service.jobs._heartbeat_delay(1000) == 293
+    assert starts == [300, 600, 900]
+
+
+def test_claim_loss_during_heartbeat_refresh_is_not_treated_as_transient(
+    mock_managed_service, mock_bloodhound_api, monkeypatch
+):
+    service = mock_managed_service
+    state = mock_bloodhound_api.app.state
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    service.jobs.run_claimed_job("collector-job-123", {}, {})
+    state.collector_job_heartbeat_statuses = [401]
+
+    def claim_lost():
+        service.jobs._claim_lost = True
+        raise cloud_jobs._CloudClaimLost
+
+    service.client._credential_refresh = claim_lost
+    clock.now = 300
+    service._poll()
+    assert service.worker.job_running is None
+    assert state.managed_events == ["heartbeat"]
+    assert service.jobs.next_heartbeat_at is None
+
+
+def test_failed_due_heartbeat_does_not_authorize_upload_refresh(
+    mock_managed_service, mock_bloodhound_api, monkeypatch, tmp_path
+):
+    service = mock_managed_service
+    job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    service.jobs.run_claimed_job(job_id, {}, {})
+    output = tmp_path / "staged"
+    output.mkdir()
+    graph = output / "graph.json"
+    graph.write_text(Graph(graph={}).model_dump_json())
+    result = Result({}, job_id, output, [graph])
+    service.worker.future.set_result(result)
+    state = mock_bloodhound_api.app.state
+    state.managed_ingest_statuses = [401]
+    state.collector_job_heartbeat_statuses = [503, 404]
+    refreshes = []
+    service.client._credential_refresh = lambda: refreshes.append(True)
+    upload = service.client.upload_collector_job_data
+
+    def upload_at_deadline(*args, **kwargs):
+        try:
+            return upload(*args, **kwargs)
+        finally:
+            clock.now = 300
+
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload_at_deadline)
+    clock.now = 299
+    service._poll()
+    assert not refreshes
+    assert result.uploaded_files == 0
+    assert output.exists()
+    assert state.managed_events == ["ingest", "heartbeat"]
+    # The failed check remains pending even on a poll before its retry deadline.
+    service._poll()
+    assert state.managed_events == ["ingest", "heartbeat"]
+    clock.now = 330
+    service._poll()
+    assert state.managed_events == ["ingest", "heartbeat", "heartbeat"]
+    assert not refreshes
+    assert not output.exists()
+    assert service.worker.job_running is None
+
+
+def test_accepted_end_is_not_resent_after_local_release_failure(
+    mock_managed_service, mock_bloodhound_api, monkeypatch
+):
+    service = mock_managed_service
+    job_id = "collector-job-123"
+    service.jobs.run_claimed_job(job_id, {}, {})
+    service.worker.future.set_result(Result({}, job_id))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            service.worker, "release", lambda result: (_ for _ in ()).throw(OSError())
+        )
+        service._poll()
+    service._poll()
+    assert mock_bloodhound_api.app.state.managed_events == ["end"]
+    assert service.worker.job_running is None
 
 
 def test_shutdown_keeps_heartbeating_until_cloud_worker_finishes(
@@ -4723,6 +4840,216 @@ def test_cloud_heartbeats_while_ingest_is_in_flight(
     )
 
 
+@pytest.mark.parametrize(
+    ("response_first", "claim_lost"),
+    [(False, False), (False, True), (True, False), (True, True), (None, True)],
+    ids=[
+        "heartbeat-valid",
+        "heartbeat-lost",
+        "response-valid",
+        "response-lost",
+        "blocked",
+    ],
+)
+def test_upload_401_deadline_is_checked_before_refresh(
+    make_service, mock_bloodhound_api, monkeypatch, tmp_path, response_first, claim_lost
+):
+    service = make_service(managed=True, mock_delivery=False)
+    monkeypatch.setattr(service.jobs, "check_cloud_collector_jobs", lambda: None)
+    job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
+    state = mock_bloodhound_api.app.state
+    state.collector_job_heartbeat_statuses = [404 if claim_lost else 200]
+    clock = FakeClock()
+    clock.install(monkeypatch)
+    service.jobs.run_claimed_job(job_id, {}, {})
+    output = tmp_path / "staged"
+    output.mkdir()
+    files = [output / f"part-{index}.json" for index in range(2)]
+    for index, path in enumerate(files):
+        path.write_bytes(f"graph-{index}".encode())
+    result = Result({}, job_id, output, files)
+    service.worker.future.set_result(result)
+    started, release, disconnected = Event(), Event(), Event()
+    events, streams, processes = [], [], []
+    original_wait = cloud_jobs.wait
+    original_request = requests.request
+    original_open = Path.open
+    original_process = cloud_jobs.multiprocessing.get_context("spawn").Process
+
+    def refresh():
+        events.append("refresh")
+        return BHECredentials(token_id="new-id", token_key="new-key")
+
+    service.client._credential_refresh = refresh
+
+    class DeliveryAPI(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            first = not started.is_set()
+            key = b"test-key" if first else b"new-key"
+            # Verify the actual signed body, not just the Authorization label.
+            digest = hmac.digest(key, f"POST{self.path}".encode(), "sha256")
+            digest = hmac.digest(
+                digest, self.headers["RequestDate"][:13].encode(), "sha256"
+            )
+            assert self.headers["Signature"] == base64.b64encode(
+                hmac.digest(digest, body, "sha256")
+            ).decode()
+            events.append("ingest")
+            if first:
+                started.set()
+                if response_first is None:
+                    # Never send a response: only client cancellation may close it.
+                    self.connection.settimeout(10)
+                    if self.rfile.read(1) == b"":
+                        disconnected.set()
+                    return
+                assert release.wait(10)
+            self.send_response(401 if first else 202)
+            self.end_headers()
+
+    def request(method, url, **kwargs):
+        endpoint = urlsplit(url).path.rsplit("/", 1)[-1]
+        events.append(endpoint)
+        response = original_request(method, url, **kwargs)
+        if endpoint == "heartbeat":
+            release.set()
+        return response
+
+    def wait(handles, timeout):
+        if "heartbeat" in events:
+            ready = original_wait(handles, timeout=10)
+            assert ready
+            return ready
+        assert started.wait(10)
+        clock.now = 300
+        if response_first:
+            release.set()
+            ready = original_wait(handles, timeout=10)
+            assert ready
+            return ready
+        return []
+
+    def open_file(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        if path in files:
+            streams.append(stream)
+        return stream
+
+    def process(*args, **kwargs):
+        child = original_process(*args, **kwargs)
+        processes.append(child)
+        return child
+
+    remove_output = service.worker._remove_output
+
+    def cleanup(path):
+        assert streams and all(stream.closed for stream in streams)
+        assert all(child._closed for child in processes)
+        if response_first is None:
+            assert disconnected.wait(5), "blocked socket was not closed by cancellation"
+        remove_output(path)
+
+    monkeypatch.setattr(cloud_jobs, "wait", wait)
+    monkeypatch.setattr(requests, "request", request)
+    monkeypatch.setattr(Path, "open", open_file)
+    monkeypatch.setattr(
+        cloud_jobs.multiprocessing.get_context("spawn"), "Process", process
+    )
+    monkeypatch.setattr(service.worker, "_remove_output", cleanup)
+    with ThreadingHTTPServer(("127.0.0.1", 0), DeliveryAPI) as server:
+        service.client.base_uri = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            service._poll()
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+    expected = ["ingest", "heartbeat"]
+    if not claim_lost:
+        expected += ["refresh", "ingest", "ingest", "end"]
+    assert events == expected
+    assert result.uploaded_files == (0 if claim_lost else 2)
+    assert service.worker.job_running is None
+    assert not output.exists()
+
+
+@pytest.mark.skipif(not hasattr(signal, "pthread_sigmask"), reason="POSIX signals")
+@pytest.mark.parametrize("during_startup", [False, True])
+def test_sigint_preserves_upload_and_scheduler_owned_drain(
+    make_service, monkeypatch, tmp_path, during_startup
+):
+    import multiprocessing.util
+
+    service = make_service(managed=True, mock_delivery=False)
+    job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
+    service.jobs.run_claimed_job(job_id, {}, {})
+    output = tmp_path / "staged"
+    output.mkdir()
+    files = [output / f"{index}.json" for index in range(2)]
+    for index, path in enumerate(files):
+        path.write_bytes(f"graph-{index}".encode())
+    result = Result({}, job_id, output, files)
+    service.worker.future.set_result(result)
+    children, bodies = [], []
+    started, release = Event(), Event()
+    spawn = multiprocessing.util.spawnv_passfds
+    original_wait = cloud_jobs.wait
+
+    class DeliveryAPI(BaseHTTPRequestHandler):
+        def do_POST(self):
+            bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if len(bodies) == 1 and not during_startup:
+                started.set()
+                assert release.wait(10)
+            self.send_response(202)
+            self.end_headers()
+
+    def spawn_child(executable, args, fds):
+        pid = spawn(executable, args, fds)
+        if any(b"spawn_main" in os.fsencode(arg) for arg in args):
+            children.append(pid)
+            if during_startup and len(children) == 1:
+                assert signal.SIGINT in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+                # The child has not received its target over the spawn pipe yet.
+                os.kill(pid, signal.SIGINT)
+                signal.raise_signal(signal.SIGINT)
+        return pid
+
+    def wait(handles, timeout):
+        if not during_startup and not service.exit:
+            assert started.wait(10)
+            os.kill(children[0], signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+            assert not original_wait(handles, timeout=0.1)
+            release.set()
+        ready = original_wait(handles, timeout=10)
+        assert ready
+        return ready
+
+    previous_handler = signal.signal(signal.SIGINT, service._exit_handler)
+    monkeypatch.setattr(multiprocessing.util, "spawnv_passfds", spawn_child)
+    monkeypatch.setattr(cloud_jobs, "wait", wait)
+    with ThreadingHTTPServer(("127.0.0.1", 0), DeliveryAPI) as server:
+        service.client.base_uri = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            service._poll()
+            service._shutdown()
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+            release.set()
+            server.shutdown()
+            thread.join()
+    assert service.exit
+    assert bodies == [b"graph-0", b"graph-1"]
+    assert len(children) == 2  # No retry process, and /end is synchronous.
+    assert result.uploaded_files == 2
+
+
 def test_cloud_shutdown_retries_upload_across_multiple_heartbeat_intervals(
     mock_managed_service, mock_bloodhound_api, monkeypatch, tmp_path
 ):
@@ -4754,9 +5081,9 @@ def test_cloud_shutdown_retries_upload_across_multiple_heartbeat_intervals(
         if content == b"file-1" and clock.now < 930:
             raise BloodHoundHTTPError("temporary outage", 503)
 
-    def heartbeat(job):
+    def heartbeat(job, **kwargs):
         heartbeats.append(clock.now)
-        return original_heartbeat(job)
+        return original_heartbeat(job, **kwargs)
 
     def check_retry_state(now):
         assert now <= 930, "Shutdown should finish once the outage ends"
@@ -5130,11 +5457,11 @@ def test_cloud_collection_stages_then_uploads_before_job_end(
 
 
 def test_failed_cloud_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
-    output = tmp_path / "output"
-    output.mkdir()
+    output = tmp_path / "openhound-job-test"
     monkeypatch.setattr(
-        scheduler_worker.tempfile, "mkdtemp", lambda **kwargs: str(output)
+        scheduler_worker.tempfile, "gettempdir", lambda: str(tmp_path)
     )
+    monkeypatch.setattr(scheduler_worker, "uuid4", lambda: SimpleNamespace(hex="test"))
     collector = SimpleNamespace(name="example", package_version="1", metadata=None)
     monkeypatch.setattr(
         scheduler_worker.CollectorManager,
@@ -5147,10 +5474,21 @@ def test_failed_cloud_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
         raise RuntimeError("conversion failed")
 
     monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", fail)
+    registered = []
+
+    def register(path):
+        assert path == output
+        assert not path.exists(), "staging must be registered before allocation"
+        registered.append(path)
+
     with pytest.raises(CloudConfigurationError, match="check worker logs"):
         _subprocess_collect(
-            "example", "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d", cloud_collection=True
+            "example",
+            "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d",
+            cloud_collection=True,
+            on_staging=register,
         )
+    assert registered == [output]
     assert not output.exists()
 
 
