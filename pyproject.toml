@@ -65,6 +65,7 @@ disable_error_code = ["import-untyped"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+testpaths = ["tests"]
 
 [tool.hatch.version]
 source = "vcs"
