@@ -18,7 +18,7 @@ from openhound.cli.preproc import preprocess
 from openhound.core import validate
 from openhound.core.asset import BaseAsset, EdgeDef, NodeDef
 from openhound.core.collect import CollectContext, Collector
-from openhound.core.configuration import FileFormat, TableFormat
+from openhound.core.configuration import FileFormat, TableFormat, WriteDisposition
 from openhound.core.convert import ConvertContext, Converter, Method
 from openhound.core.models.extension import Extension
 from openhound.core.preproc import PreProcContext, PreProcessor
@@ -391,7 +391,10 @@ class OpenHound:
         *dlt_args,
         **dlt_kwargs,
     ):
-        """Decorator to register a DLT transformer with added exception handling."""
+        """Register a DLT transformer, defaulting to full-state replacement."""
+
+        if dlt_kwargs.get("write_disposition") is None:
+            dlt_kwargs["write_disposition"] = WriteDisposition.REPLACE.value
 
         def decorator(func: Callable) -> DltResource:
             transformer_name = dlt_kwargs.get("name", func.__name__)
@@ -408,7 +411,10 @@ class OpenHound:
         *dlt_args,
         **dlt_kwargs,
     ):
-        """Decorator to register a DLT resource with added exception handling."""
+        """Register a DLT resource, defaulting to full-state replacement."""
+
+        if dlt_kwargs.get("write_disposition") is None:
+            dlt_kwargs["write_disposition"] = WriteDisposition.REPLACE.value
 
         def decorator(func: Callable) -> DltResource:
             resource_name = dlt_kwargs.get("name", func.__name__)

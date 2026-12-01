@@ -30,6 +30,12 @@ DEFAULT_SCHEMA_CONTRACT = {
 
 
 class Collector(BasePipeline):
+    """Collect using resource dispositions unless explicitly overridden globally.
+
+    OpenHound resource/transformer decorators default to ``replace`` for full-state
+    snapshots. Resources created directly with DLT retain DLT's own defaults.
+    """
+
     def __init__(
         self,
         name: str,
@@ -39,7 +45,7 @@ class Collector(BasePipeline):
         schema_contract: dict | None = None,
         file_format: FileFormat | str | None = None,
         table_format: TableFormat | str | None = None,
-        write_disposition: WriteDisposition | None = WriteDisposition.REPLACE,
+        write_disposition: WriteDisposition | None = None,
     ):
         self.storage = WriterSettings.from_configuration(
             file_format=file_format, table_format=table_format
