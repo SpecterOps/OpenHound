@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from multiprocessing.connection import Connection, wait
 from pathlib import Path
 from typing import Any, BinaryIO
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import dlt
 import psutil
@@ -63,6 +63,8 @@ POLL_INTERVAL = 30  # seconds; fixed poll/check-in cadence, must remain below BH
 # BHE renews using each job type's claim_ttl. Renew every five minutes, leaving
 # headroom for transient failures with the deployed job types' TTLs.
 HEARTBEAT_INTERVAL = 300  # seconds
+
+_worker_resources: Connection | None = None
 
 
 class ExtensionNotFoundError(Exception):
@@ -113,6 +115,14 @@ class Result:
     upload_failure: str | None = None
 
 
+def _initialize_collection_worker(
+    queue: Any, level: int, resources: Connection
+) -> None:
+    global _worker_resources
+    _worker_resources = resources
+    openhound_logging.configure_worker_logging(queue, level)
+
+
 def _subprocess_collect(
     collector_name: str,
     job_id: int | str,
@@ -130,7 +140,7 @@ def _subprocess_collect(
         collector_name: The name of the extension to run.
         job_id: The Job ID as returned by BHE.
         managed: Stage OpenGraph files for upload after collection completes.
-        workspace: Scheduler-owned fallback when managed runs aren't persisted.
+        workspace: Explicit fallback when managed runs aren't persisted.
 
     Returns:
         Result: The result of the collection, including the collected data and the job ID.
@@ -145,6 +155,8 @@ def _subprocess_collect(
     ):
         # DLT's local subprocesses inherit the worker's group.
         os.setpgid(0, 0)
+        if _worker_resources is not None:
+            _worker_resources.send(os.getpid())
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # Context and redaction surround imports, configuration, pipeline setup, and
     # failure diagnostics. The queue handler applies them before serialization.
@@ -250,6 +262,13 @@ def _collect_in_worker(
             run_root = Path(runs_directory) if runs_directory else None
             if managed and run_root is None:
                 run_root = workspace
+                if run_root is None and _worker_resources is not None:
+                    run_root = Path(
+                        tempfile.gettempdir(), f"openhound-job-{uuid4().hex}"
+                    )
+                    # Tell the scheduler before creating anything it may need to remove.
+                    _worker_resources.send(run_root)
+                    run_root.mkdir(mode=0o700)
                 if run_root is None:
                     raise RuntimeError(
                         "Managed collection requires an isolated workspace"
@@ -301,6 +320,9 @@ def _upload_staged_data(
     position: int,
     result: Connection,
 ) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if hasattr(signal, "pthread_sigmask"):
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
     with result:
         try:
             if isinstance(data, Path):
@@ -389,6 +411,8 @@ class Service:
         self.job_running: int | str | None = None
         self.managed_job_id: str | None = None
         self._managed_workspace: Path | None = None
+        self._managed_worker_group: int | None = None
+        self._managed_worker_pending = False
         self._managed_claim_lost = False
         self.next_heartbeat_at: float | None = None
         self.client.before_managed_completion_attempt = self._check_managed_claim_if_due
@@ -398,9 +422,16 @@ class Service:
         self.future: Future[Result] | None = None
         self._worker_context = multiprocessing.get_context("spawn")
         self._worker_logging = openhound_logging.WorkerLogRouter(self._worker_context)
+        # Pass the pipe when spawning the worker, rather than through the pool's
+        # task queue (which would open a temporary resource-sharing socket).
+        self._worker_resource_reader, self._worker_resource_writer = (
+            self._worker_context.Pipe(duplex=False)
+        )
         try:
             self.executor = self._create_executor()
         except BaseException:
+            self._worker_resource_reader.close()
+            self._worker_resource_writer.close()
             self._worker_logging.close()
             raise
 
@@ -432,6 +463,8 @@ class Service:
         try:
             self.executor.shutdown(wait=True, cancel_futures=True)
         finally:
+            self._worker_resource_reader.close()
+            self._worker_resource_writer.close()
             self._worker_logging.close()
         logger.info("Collection service stopped.")
 
@@ -465,7 +498,38 @@ class Service:
             return self.interval
         return min(self.interval, heartbeat_delay)
 
-    def _clear_running_job(self) -> None:
+    def _read_managed_worker_resources(self) -> None:
+        """Read resources registered before the worker used them."""
+        if not self._managed_worker_pending:
+            return
+        reader = self._worker_resource_reader
+        while reader.poll():
+            try:
+                resource = reader.recv()
+            except EOFError:
+                break
+            if isinstance(resource, int):
+                self._managed_worker_group = resource
+            else:
+                self._managed_workspace = resource
+
+    def _finish_managed_worker(self) -> None:
+        """Stop and reap remaining DLT children after the executor is joined."""
+        self._read_managed_worker_resources()
+        group_id = self._managed_worker_group
+        if group_id is not None:
+            _stop_worker_group(group_id)
+            # When the scheduler is PID 1, orphaned DLT children are ours to reap.
+            with suppress(ChildProcessError):
+                while True:
+                    os.waitpid(-group_id, 0)
+            self._managed_worker_group = None
+        self._managed_worker_pending = False
+
+    def _clear_running_job(self, result: Result | None = None) -> None:
+        self._finish_managed_worker()
+        if result is not None:
+            self._remove_job_output(result)
         if self._managed_workspace is not None:
             try:
                 shutil.rmtree(self._managed_workspace)
@@ -483,11 +547,19 @@ class Service:
         self.next_heartbeat_at = None
 
     def _reset_executor(self) -> None:
-        """Tear down and recreate the process pool after it has entered a broken state."""
+        """Join the old pool and clean up its managed worker before replacing it."""
+        self._read_managed_worker_resources()
+        if self._managed_worker_group is not None:
+            # A completed future does not guarantee worker exit: DLT's pool
+            # finalizers (or inherited pool pipes) can still keep it alive.
+            _stop_worker_group(self._managed_worker_group)
         try:
             self.executor.shutdown(wait=True, cancel_futures=True)
         except Exception:
-            logger.exception("Error shutting down broken executor.")
+            logger.exception("Error shutting down collection executor.")
+            if self._managed_worker_pending:
+                raise
+        self._finish_managed_worker()
         self.executor = self._create_executor()
 
     def _create_executor(self) -> ProcessPoolExecutor:
@@ -495,8 +567,12 @@ class Service:
             max_workers=1,
             max_tasks_per_child=1,
             mp_context=self._worker_context,
-            initializer=openhound_logging.configure_worker_logging,
-            initargs=(self._worker_logging.queue, logging.getLogger().level),
+            initializer=_initialize_collection_worker,
+            initargs=(
+                self._worker_logging.queue,
+                logging.getLogger().level,
+                self._worker_resource_writer,
+            ),
         )
 
     def check_jobs(self) -> Job | None:
@@ -812,16 +888,11 @@ class Service:
         try:
             worker_args: tuple[Any, ...]
             if managed:
-                # The parent can remove the fallback even when it kills the worker.
-                self._managed_workspace = Path(
-                    tempfile.mkdtemp(prefix="openhound-job-")
-                )
                 worker_args = (
                     dict(params or {}),
                     dict(secrets or {}),
                     True,
                     dict(environment) if environment else None,
-                    self._managed_workspace,
                 )
             else:
                 worker_args = (None, None)
@@ -831,6 +902,7 @@ class Service:
                 job_id,
                 *worker_args,
             )
+            self._managed_worker_pending = managed
         except BrokenProcessPool:
             logger.exception("Failed to submit job %s: process pool is broken.", job_id)
             self._reset_executor()
@@ -878,7 +950,8 @@ class Service:
         if self._managed_claim_lost:
             raise ManagedJobDiscarded("Managed collector claim lost")
         deadline = self.next_heartbeat_at
-        if deadline is None or time.monotonic() < deadline:
+        started_at = time.monotonic()
+        if deadline is None or started_at < deadline:
             return
         try:
             self.client.heartbeat_collector_job(job_id)
@@ -900,7 +973,7 @@ class Service:
             )
         else:
             logger.info("Managed collector job %s heartbeat succeeded.", job_id)
-        self.next_heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
+        self.next_heartbeat_at = started_at + HEARTBEAT_INTERVAL
 
     def _send_upload_with_heartbeats(
         self, transfer: Callable[[bytes | BinaryIO], Response], data: bytes | BinaryIO
@@ -918,7 +991,16 @@ class Service:
             upload = self._worker_context.Process(
                 target=_upload_staged_data, args=(transfer, source, position, sender)
             )
-            upload.start()
+            # Spawn inherits the signal mask. The child ignores terminal SIGINT
+            # before unblocking it, including interrupts during Python startup.
+            if hasattr(signal, "pthread_sigmask"):
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                try:
+                    upload.start()
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            else:
+                upload.start()
             sender.close()
             try:
                 while not wait([upload.sentinel], self._time_until_next_heartbeat()):
@@ -931,6 +1013,9 @@ class Service:
             finally:
                 upload.join()
                 upload.close()
+            # The upload can finish at the same time the heartbeat comes due.
+            # Check before handling its status, including a 401 that could refresh.
+            self._check_managed_claim_if_due()
             # Only read the small result after the process has exited.
             try:
                 outcome = result.recv()
@@ -953,29 +1038,29 @@ class Service:
         processes = (self.executor._processes or {}).copy()
         for process in processes.values():
             process.kill()
-        groups = list(processes) if hasattr(os, "killpg") else []
-        for group_id in groups:
-            _stop_worker_group(group_id)
+        # A DLT child created with fork can still hold the worker's pool pipes.
+        self._read_managed_worker_resources()
+        if self._managed_worker_group is not None:
+            _stop_worker_group(self._managed_worker_group)
         self.executor.shutdown(wait=True, cancel_futures=True)
-        # When the scheduler is PID 1, orphaned DLT children are ours to reap.
-        # Let the executor reap its own workers before waiting by group.
-        for group_id in groups:
-            with suppress(ChildProcessError):
-                while os.waitpid(-group_id, os.WNOHANG)[0]:
-                    pass
         # Completed workers can leave staged output awaiting upload.
+        result = None
         if (
             future is not None
             and future.done()
             and not future.cancelled()
             and future.exception() is None
         ):
-            self._remove_job_output(future.result())
-        self._clear_running_job()
+            result = future.result()
+        self._clear_running_job(result)
         self.executor = self._create_executor()
 
     def _handle_completed_job(self, future: Future[Result]) -> None:
         """Report the completed worker's outcome through the active job API."""
+        # Retire the managed worker (and any orphaned children) before reporting
+        # its outcome. The process group is scoped to the job, not the executor.
+        if self._managed_worker_pending:
+            self._reset_executor()
         result: Result | None = None
         try:
             result = future.result()
@@ -999,10 +1084,9 @@ class Service:
                 },
             )
         except BrokenProcessPool:
-            logger.exception(
-                "Collection worker was terminated abruptly; resetting process pool."
-            )
-            self._reset_executor()
+            logger.exception("Collection worker was terminated abruptly.")
+            if self.managed_job_id is None:
+                self._reset_executor()
             status = JobStatus.FAILED
             message = (
                 f"Collection worker for '{self.collector_name}' was terminated abruptly"
@@ -1067,9 +1151,7 @@ class Service:
             if self.managed_job_id is not None:
                 self._abort_managed_job(self.managed_job_id)
             return
-        if self.managed_job_id is not None and result is not None:
-            self._remove_job_output(result)
-        self._clear_running_job()
+        self._clear_running_job(result if self.managed_job_id is not None else None)
 
     def _remove_job_output(self, result: Result) -> None:
         if result.output_path is not None:

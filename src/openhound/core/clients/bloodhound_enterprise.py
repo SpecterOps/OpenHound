@@ -145,6 +145,10 @@ class BloodHoundEnterprise(BloodHound):
             if error.code != 401 or self._credential_refresh is None:
                 raise
 
+        # A response can arrive after the next heartbeat becomes due. Do not
+        # fetch credentials for a lost claim, even if this attempt returned 401.
+        if before_attempt is not None:
+            before_attempt()
         if body is not None and not isinstance(body, bytes) and position is not None:
             body.seek(position)
         logger.info("BHE authentication failed; refreshing managed credentials.")

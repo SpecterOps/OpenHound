@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures.process import BrokenProcessPool
+from multiprocessing import Pipe
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -416,8 +417,25 @@ def test_scheduler_runs_directory_precedence(
         service.dataflow, "pipeline", lambda **kwargs: calls.append(kwargs) or {}
     )
 
-    workspace = tmp_path / "temporary" if managed else None
-    service._collect_in_worker("example", 42, managed, workspace)
+    def unavailable_temp_directory():
+        pytest.fail("persistent saved runs must not look up a temporary directory")
+
+    if expected:
+        monkeypatch.setattr(service.tempfile, "gettempdir", unavailable_temp_directory)
+    else:
+        monkeypatch.setattr(service.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    workspace = None
+    reader, writer = Pipe(duplex=False)
+    with reader, writer:
+        monkeypatch.setattr(service, "_worker_resources", writer)
+        service._collect_in_worker("example", 42, managed)
+        if managed and expected is None:
+            assert reader.poll()
+            workspace = reader.recv()
+            assert workspace.parent == tmp_path
+            assert workspace.name.startswith("openhound-job-")
+        assert not reader.poll()
 
     (call,) = calls
     run = call.get("saved_run")

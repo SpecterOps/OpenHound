@@ -135,3 +135,20 @@ Saved workspaces are retained without automatic pruning, including successful
 runs. Plan disk capacity and remove runs only after their data is no longer
 needed and no process owns them. This feature does not import data collected
 before saved runs were enabled.
+
+### Enabling managed-job claim expiry
+
+Deploy updated OpenHound cloud collectors before enabling BHE claim expiry.
+With expiry still disabled, verify against BHE 9.11.0 stage that a heartbeat
+advances `claim_expires_at` on a running AWS job at the five-minute cadence.
+Compare against the lease **after `/start` and before the first ingest**:
+both starting a job and accepting an upload also extend the lease, so neither
+proves heartbeat renewal.
+
+Check the deployed job types' retry policy too. Until BHE can fence each
+heartbeat, ingest, and completion to the individual claim attempt, keep
+`max_attempts` at `1`: a re-claimed job can reuse its ID and managed identity,
+so stale requests can otherwise be accepted for the new attempt.
+
+Enable claim expiry only after that check succeeds with the deployed collectors.
+Local Docker verification does not replace this deployed-stage check.
