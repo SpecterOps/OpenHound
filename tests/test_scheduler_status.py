@@ -49,7 +49,7 @@ def test_status_http_and_process_lifecycle():
         status.reserve("job", "claiming")
         assert snapshot() == busy
 
-        status.draining = True
+        status.request_draining()
         draining = snapshot()
         assert draining["state"] == "draining"
         assert draining["instance_id"] == initial["instance_id"]
