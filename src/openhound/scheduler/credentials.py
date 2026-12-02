@@ -21,7 +21,7 @@ from openhound.core.clients.aws_secrets_manager import (
     _classify_aws_error,
     _configure_safe_sdk_logging,
 )
-from openhound.core.clients.models.jobs import CollectorJob
+from openhound.core.clients.models.jobs import CloudCollectorJob
 from openhound.scheduler.configuration import (
     CloudConfigurationError,
     JobEnvironment,
@@ -69,7 +69,7 @@ class CredentialPreparationError(CloudConfigurationError):
 
 
 def prepare_job_credentials(
-    job: CollectorJob, load_secret: Callable[[str], SecretValue]
+    job: CloudCollectorJob, load_secret: Callable[[str], SecretValue]
 ) -> tuple[dict[str, Any], JobEnvironment]:
     """Retrieve and validate configuration secrets or bound credential inputs."""
     reference = job.secret_key_id

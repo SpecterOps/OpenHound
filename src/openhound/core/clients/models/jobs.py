@@ -56,7 +56,7 @@ class JobsEnd(BaseModel):
     data: Job
 
 
-class CollectorJob(BaseModel):
+class CloudCollectorJob(BaseModel):
     id: UUID
     job_schedule_id: UUID | None
     job_profile_id: UUID | None
@@ -81,15 +81,15 @@ class CollectorJob(BaseModel):
     updated_at: datetime
 
 
-class CollectorJobsAvailableData(BaseModel):
-    jobs: list[CollectorJob]
+class CloudCollectorJobsAvailableData(BaseModel):
+    jobs: list[CloudCollectorJob]
 
 
-class CollectorJobsAvailable(BaseModel):
+class CloudCollectorJobsAvailable(BaseModel):
     count: int
     skip: int
     limit: int
-    data: CollectorJobsAvailableData
+    data: CloudCollectorJobsAvailableData
 
 
 class ManagementOperationType(StrEnum):

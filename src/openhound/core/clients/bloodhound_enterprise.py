@@ -19,8 +19,8 @@ from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound import BloodHound, BloodHoundHTTPError
 from openhound.core.clients.models.jobs import (
     ArtifactUploadSession,
-    CollectorJob,
-    CollectorJobsAvailable,
+    CloudCollectorJob,
+    CloudCollectorJobsAvailable,
     JobsAvailable,
     JobsCurrent,
     JobsEnd,
@@ -38,28 +38,29 @@ class JobStatus(str, Enum):
     FAILED = "failed"
 
 
-class ManagedJobOutcome(str, Enum):
+class CloudCollectorJobOutcome(str, Enum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
 
 
-MANAGED_JOB_END_MAX_ATTEMPTS = 4
-MANAGED_JOB_END_RETRY_DELAY_SECONDS = 2
-MANAGED_JOB_END_CONNECT_TIMEOUT_SECONDS = 10
-MANAGED_JOB_END_READ_TIMEOUT_SECONDS = 120
-MANAGED_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS = 10
-MANAGED_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS = 20
+CLOUD_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS = 10
+CLOUD_JOB_AVAILABLE_READ_TIMEOUT_SECONDS = 20
+CLOUD_JOB_CLAIM_MAX_ATTEMPTS = 4
+CLOUD_JOB_CLAIM_RETRY_DELAY_SECONDS = 2
+CLOUD_JOB_CLAIM_CONNECT_TIMEOUT_SECONDS = 10
+CLOUD_JOB_CLAIM_READ_TIMEOUT_SECONDS = 20
+CLOUD_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS = 10
+CLOUD_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS = 20
+CLOUD_JOB_END_MAX_ATTEMPTS = 4
+CLOUD_JOB_END_RETRY_DELAY_SECONDS = 2
+CLOUD_JOB_END_CONNECT_TIMEOUT_SECONDS = 10
+CLOUD_JOB_END_READ_TIMEOUT_SECONDS = 120
+
 SUPPORT_BUNDLE_PART_SIZE = 8 * 1024 * 1024  # 8 MiB
 SUPPORT_BUNDLE_MAX_RETRIES = 3
 SUPPORT_BUNDLE_RETRY_DELAY_SECONDS = 2
 SUPPORT_BUNDLE_CONNECT_TIMEOUT_SECONDS = 10
 SUPPORT_BUNDLE_READ_TIMEOUT_SECONDS = 120
-MANAGED_COLLECTOR_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS = 10
-MANAGED_COLLECTOR_JOB_AVAILABLE_READ_TIMEOUT_SECONDS = 20
-MANAGED_JOB_CLAIM_MAX_ATTEMPTS = 4
-MANAGED_JOB_CLAIM_RETRY_DELAY_SECONDS = 2
-MANAGED_JOB_CLAIM_CONNECT_TIMEOUT_SECONDS = 10
-MANAGED_JOB_CLAIM_READ_TIMEOUT_SECONDS = 20
 
 T = TypeVar("T")
 
@@ -92,7 +93,7 @@ class BloodHoundEnterprise(BloodHound):
         extra_headers: dict[str, str] | None = None,
         timeout: tuple[float, float] | None = None,
     ):
-        """Make a BHE request, refreshing Cloud Collection credentials once after a 401."""
+        """Make a BHE request, retrying once after a 401 if refresh is configured."""
         position = (
             body.tell() if body is not None and not isinstance(body, bytes) else None
         )
@@ -122,6 +123,7 @@ class BloodHoundEnterprise(BloodHound):
             timeout=timeout,
         )
 
+    # Standard Collection jobs
     @property
     def jobs_available(self) -> JobsAvailable:
         path = "/api/v2/jobs/available"
@@ -133,88 +135,6 @@ class BloodHoundEnterprise(BloodHound):
         path = "/api/v2/jobs/current"
         response = self.request(method="GET", path=path)
         return JobsCurrent.model_validate(response.json())
-
-    def available_collector_jobs(self, job_key: str) -> CollectorJobsAvailable:
-        """Return the next job from BHE's Cloud Collection queue.
-
-        This endpoint is used only by Cloud Collection deployments and is not
-        part of the standard open-source/self-hosted collector workflow.
-        """
-        encoded_job_key = quote(f"eq:{job_key}", safe="")
-        path = (
-            "/api/v2/collie-job-queue/available?limit=1&job_key="
-            f"{encoded_job_key}&sort_by=-priority&sort_by=created_at"
-        )
-        logger.debug(
-            "Polling Cloud Collection job queue.",
-            extra={"endpoint": path, "job_key": job_key},
-        )
-        try:
-            response = self.request(
-                method="GET",
-                path=path,
-                timeout=(
-                    MANAGED_COLLECTOR_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS,
-                    MANAGED_COLLECTOR_JOB_AVAILABLE_READ_TIMEOUT_SECONDS,
-                ),
-            )
-        except (BloodHoundHTTPError, requests.RequestException) as error:
-            logger.error(
-                "Cloud Collection job queue request failed.",
-                extra={"endpoint": path, "job_key": job_key},
-            )
-            raise _safe_cloud_collection_request_error(error) from None
-        try:
-            return CollectorJobsAvailable.model_validate(response.json())
-        except (ValueError, TypeError, KeyError):
-            raise RuntimeError("Invalid Cloud Collection queue response") from None
-
-    def claim_collector_job(self, job_id: str) -> CollectorJob:
-        """Claim job from BHE's Cloud Collection job queue.
-
-        This is used only by Cloud Collection deployments and is not
-        part of the standard open-source/self-hosted collector workflow.
-        """
-        path = f"/api/v2/collie-job-queue/{job_id}/claim"
-        for attempt in range(1, MANAGED_JOB_CLAIM_MAX_ATTEMPTS + 1):
-            context = {
-                "endpoint": path,
-                "job_id": job_id,
-                "attempt": attempt,
-                "max_attempts": MANAGED_JOB_CLAIM_MAX_ATTEMPTS,
-            }
-            logger.debug("Sending Cloud Collection claim request.", extra=context)
-            try:
-                response = self.request(
-                    method="POST",
-                    path=path,
-                    timeout=(
-                        MANAGED_JOB_CLAIM_CONNECT_TIMEOUT_SECONDS,
-                        MANAGED_JOB_CLAIM_READ_TIMEOUT_SECONDS,
-                    ),
-                )
-            except Exception as error:  # noqa: BLE001 - redact provider errors
-                retryable = self._is_transient_request_error(
-                    error, (requests.ConnectionError, requests.Timeout)
-                )
-                logger.debug(
-                    "Cloud Collection claim request failed.",
-                    extra={
-                        **context,
-                        "retryable": retryable,
-                        "status_code": getattr(error, "code", None),
-                    },
-                )
-                if not retryable or attempt == MANAGED_JOB_CLAIM_MAX_ATTEMPTS:
-                    raise _safe_cloud_collection_request_error(error) from None
-                time.sleep(MANAGED_JOB_CLAIM_RETRY_DELAY_SECONDS)
-                continue
-            try:
-                return CollectorJob.model_validate(response.json()["data"]["job"])
-            except (ValueError, TypeError, KeyError):
-                raise RuntimeError("Invalid Cloud Collection claim response") from None
-
-        raise AssertionError("Cloud Collection claim retry loop exited unexpectedly.")
 
     def start_job(self, job_id: int) -> JobStart:
         path = "/api/v2/jobs/start"
@@ -229,36 +149,136 @@ class BloodHoundEnterprise(BloodHound):
         response = self.request(method="POST", path=path, body=job_content.encode())
         return JobsEnd.model_validate(response.json())
 
-    def start_collector_job(self, job_id: str) -> None:
-        """Move a claimed Cloud Collection job to running."""
+    # Cloud Collection queue
+    def available_cloud_collector_jobs(
+        self, job_key: str
+    ) -> CloudCollectorJobsAvailable:
+        """Fetch at most one job, ordered by priority and then creation time."""
+        encoded_job_key = quote(f"eq:{job_key}", safe="")
+        path = (
+            "/api/v2/collie-job-queue/available?limit=1&job_key="
+            f"{encoded_job_key}&sort_by=-priority&sort_by=created_at"
+        )
+        logger.debug(
+            "Polling Cloud Collection job queue.",
+            extra={"endpoint": path, "job_key": job_key},
+        )
+        try:
+            response = self.request(
+                method="GET",
+                path=path,
+                timeout=(
+                    CLOUD_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS,
+                    CLOUD_JOB_AVAILABLE_READ_TIMEOUT_SECONDS,
+                ),
+            )
+        except (BloodHoundHTTPError, requests.RequestException) as error:
+            logger.error(
+                "Cloud Collection job queue request failed.",
+                extra={"endpoint": path, "job_key": job_key},
+            )
+            raise _safe_cloud_collection_request_error(error) from None
+        try:
+            return CloudCollectorJobsAvailable.model_validate(response.json())
+        except (ValueError, TypeError, KeyError):
+            raise RuntimeError("Invalid Cloud Collection queue response") from None
+
+    def claim_cloud_collector_job(self, job_id: str) -> CloudCollectorJob:
+        """Claim a job, retrying transient request failures."""
+        path = f"/api/v2/collie-job-queue/{job_id}/claim"
+        for attempt in range(1, CLOUD_JOB_CLAIM_MAX_ATTEMPTS + 1):
+            context = {
+                "endpoint": path,
+                "job_id": job_id,
+                "attempt": attempt,
+                "max_attempts": CLOUD_JOB_CLAIM_MAX_ATTEMPTS,
+            }
+            logger.debug("Sending Cloud Collection claim request.", extra=context)
+            try:
+                response = self.request(
+                    method="POST",
+                    path=path,
+                    timeout=(
+                        CLOUD_JOB_CLAIM_CONNECT_TIMEOUT_SECONDS,
+                        CLOUD_JOB_CLAIM_READ_TIMEOUT_SECONDS,
+                    ),
+                )
+            except Exception as error:  # noqa: BLE001 - redact provider errors
+                retryable = self._is_transient_request_error(
+                    error, (requests.ConnectionError, requests.Timeout)
+                )
+                logger.debug(
+                    "Cloud Collection claim request failed.",
+                    extra={
+                        **context,
+                        "retryable": retryable,
+                        "status_code": getattr(error, "code", None),
+                    },
+                )
+                if not retryable or attempt == CLOUD_JOB_CLAIM_MAX_ATTEMPTS:
+                    raise _safe_cloud_collection_request_error(error) from None
+                time.sleep(CLOUD_JOB_CLAIM_RETRY_DELAY_SECONDS)
+                continue
+            try:
+                return CloudCollectorJob.model_validate(response.json()["data"]["job"])
+            except (ValueError, TypeError, KeyError):
+                raise RuntimeError("Invalid Cloud Collection claim response") from None
+
+        raise AssertionError("Cloud Collection claim retry loop exited unexpectedly.")
+
+    def start_cloud_collector_job(self, job_id: str) -> None:
+        """Move a claimed job to running."""
         self.request(
             method="POST",
             path=f"/api/v2/collie-job-queue/{job_id}/start",
             timeout=(
-                MANAGED_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS,
-                MANAGED_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS,
+                CLOUD_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS,
+                CLOUD_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS,
             ),
         )
 
-    def heartbeat_collector_job(self, job_id: str) -> None:
-        """Renew the claim for a running Cloud Collection job."""
+    def heartbeat_cloud_collector_job(self, job_id: str) -> None:
+        """Renew the claim for a running job."""
         self.request(
             method="POST",
             path=f"/api/v2/collie-job-queue/{job_id}/heartbeat",
             timeout=(
-                MANAGED_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS,
-                MANAGED_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS,
+                CLOUD_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS,
+                CLOUD_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS,
             ),
         )
 
-    def end_collector_job(
+    def upload_cloud_collector_job_data(
+        self,
+        collector_job_id: UUID | str,
+        data: bytes | BinaryIO,
+        content_type: str = "application/json",
+        content_encoding: str | None = None,
+    ) -> None:
+        """Upload one data file for a running job before reporting its outcome.
+
+        Media type and encoding must match the supplied file.
+        """
+        job_id = UUID(str(collector_job_id))
+        headers = {"Content-Type": content_type}
+        if content_encoding is not None:
+            headers["Content-Encoding"] = content_encoding
+        self.request(
+            method="POST",
+            path=f"/api/v2/collie-job-queue/{job_id}/ingest",
+            body=data,
+            extra_headers=headers,
+            timeout=(10, 120),
+        )
+
+    def end_cloud_collector_job(
         self,
         job_id: str,
-        outcome: ManagedJobOutcome,
+        outcome: CloudCollectorJobOutcome,
         failure_message: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        """End a claimed Cloud Collection job."""
+        """Report a job's final outcome, retrying transient request failures."""
         path = f"/api/v2/collie-job-queue/{job_id}/end"
         payload: dict[str, Any] = {"outcome": outcome.value}
         if failure_message is not None:
@@ -266,18 +286,18 @@ class BloodHoundEnterprise(BloodHound):
         if metadata is not None:
             payload["metadata"] = metadata
         body = json.dumps(payload).encode()
-        for attempt in range(1, MANAGED_JOB_END_MAX_ATTEMPTS + 1):
+        for attempt in range(1, CLOUD_JOB_END_MAX_ATTEMPTS + 1):
             log_context = {
                 "job_id": job_id,
                 "outcome": outcome.value,
                 "attempt": attempt,
-                "max_attempts": MANAGED_JOB_END_MAX_ATTEMPTS,
+                "max_attempts": CLOUD_JOB_END_MAX_ATTEMPTS,
             }
             logger.info(
                 "Attempting to end Cloud Collection job %s (%s/%s).",
                 job_id,
                 attempt,
-                MANAGED_JOB_END_MAX_ATTEMPTS,
+                CLOUD_JOB_END_MAX_ATTEMPTS,
                 extra=log_context,
             )
             logger.debug(
@@ -296,8 +316,8 @@ class BloodHoundEnterprise(BloodHound):
                     path=path,
                     body=body,
                     timeout=(
-                        MANAGED_JOB_END_CONNECT_TIMEOUT_SECONDS,
-                        MANAGED_JOB_END_READ_TIMEOUT_SECONDS,
+                        CLOUD_JOB_END_CONNECT_TIMEOUT_SECONDS,
+                        CLOUD_JOB_END_READ_TIMEOUT_SECONDS,
                     ),
                 )
             except Exception as error:  # noqa: BLE001 - redact provider errors
@@ -325,18 +345,18 @@ class BloodHoundEnterprise(BloodHound):
                     },
                 )
 
-                if not retryable or attempt == MANAGED_JOB_END_MAX_ATTEMPTS:
+                if not retryable or attempt == CLOUD_JOB_END_MAX_ATTEMPTS:
                     raise _safe_cloud_collection_request_error(error) from None
 
                 logger.debug(
                     "Retrying Cloud Collection job end request in %s seconds.",
-                    MANAGED_JOB_END_RETRY_DELAY_SECONDS,
+                    CLOUD_JOB_END_RETRY_DELAY_SECONDS,
                     extra={
                         **log_context,
-                        "retry_delay_seconds": MANAGED_JOB_END_RETRY_DELAY_SECONDS,
+                        "retry_delay_seconds": CLOUD_JOB_END_RETRY_DELAY_SECONDS,
                     },
                 )
-                time.sleep(MANAGED_JOB_END_RETRY_DELAY_SECONDS)
+                time.sleep(CLOUD_JOB_END_RETRY_DELAY_SECONDS)
             else:
                 logger.info(
                     "Cloud Collection job %s ended successfully.",
@@ -354,30 +374,6 @@ class BloodHoundEnterprise(BloodHound):
         compressed_data = gzip.compress(data.encode())
         self.request(
             method="POST", path=path, body=compressed_data, extra_headers=headers
-        )
-
-    def upload_collector_job_data(
-        self,
-        collector_job_id: UUID | str,
-        data: bytes | BinaryIO,
-        content_type: str = "application/json",
-        content_encoding: str | None = None,
-    ) -> None:
-        """Upload one data file before ending a running Cloud Collection job.
-
-        Media type and encoding must match the supplied file. Credentials are
-        refreshed through the same request path used by other Cloud Collection calls.
-        """
-        job_id = UUID(str(collector_job_id))
-        headers = {"Content-Type": content_type}
-        if content_encoding is not None:
-            headers["Content-Encoding"] = content_encoding
-        self.request(
-            method="POST",
-            path=f"/api/v2/collie-job-queue/{job_id}/ingest",
-            body=data,
-            extra_headers=headers,
-            timeout=(10, 120),
         )
 
     @property

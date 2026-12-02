@@ -12,9 +12,9 @@ from openhound.core.clients.aws_secrets_manager import AWSSecretsManager
 from openhound.core.clients.bloodhound import BloodHoundHTTPError
 from openhound.core.clients.bloodhound_enterprise import (
     BloodHoundEnterprise,
-    ManagedJobOutcome,
+    CloudCollectorJobOutcome,
 )
-from openhound.core.clients.models.jobs import CollectorJob
+from openhound.core.clients.models.jobs import CloudCollectorJob
 from openhound.scheduler.configuration import CloudConfigurationError, JobEnvironment
 from openhound.scheduler.credentials import (
     CredentialPreparationError,
@@ -47,7 +47,7 @@ class PreparedCloudJob:
     Keep credentials in the in-memory worker handoff; never persist or log them.
     """
 
-    job: CollectorJob = field(repr=False)
+    job: CloudCollectorJob = field(repr=False)
     credentials: dict[str, Any] = field(repr=False)
     environment: JobEnvironment = field(default_factory=dict, repr=False)
 
@@ -150,11 +150,11 @@ class CloudJobs:
             return max(0, min(interval, self._drain_deadline - time.monotonic()))
         return None
 
-    def check_cloud_collector_jobs(self) -> CollectorJob | None:
+    def check_cloud_collector_jobs(self) -> CloudCollectorJob | None:
         """Return the first available job from the Cloud Collection queue."""
         logger.info("Checking for new Cloud Collection jobs in BloodHound Enterprise.")
         collector_name = self.worker.collector_name
-        available_jobs = self.client.available_collector_jobs(collector_name)
+        available_jobs = self.client.available_cloud_collector_jobs(collector_name)
         for job in available_jobs.data.jobs:
             if job.job_key == collector_name:
                 return job
@@ -170,7 +170,7 @@ class CloudJobs:
             self.status.release(job_id)
 
     def _load_cloud_credentials(
-        self, job: CollectorJob
+        self, job: CloudCollectorJob
     ) -> tuple[dict[str, Any], JobEnvironment]:
         """Retrieve and validate credentials, exposing only a safe failure message."""
         logger.debug(
@@ -194,7 +194,7 @@ class CloudJobs:
                 "Credential secret retrieval failed",
             ) from None
 
-    def _validate_cloud_claim(self, job: CollectorJob, job_id: str) -> None:
+    def _validate_cloud_claim(self, job: CloudCollectorJob, job_id: str) -> None:
         """Check the job identity and lease confirmed by BHE's claim response."""
 
         # The authenticated claim endpoint confirms the holder. Reclaiming does
@@ -226,7 +226,7 @@ class CloudJobs:
             return None
         self._pending_cloud_claim = job_id
         try:
-            job = self.client.claim_collector_job(job_id)
+            job = self.client.claim_cloud_collector_job(job_id)
         except BloodHoundHTTPError as error:
             if error.code in (404, 409):
                 # An existing claimed job held by this client would return 200.
@@ -368,7 +368,7 @@ class CloudJobs:
             if attempt is None:
                 return
         try:
-            self.client.start_collector_job(job_id)
+            self.client.start_cloud_collector_job(job_id)
         except BloodHoundHTTPError as error:
             if error.code in (404, 409):
                 self._clear_pending_cloud_start()
@@ -395,12 +395,12 @@ class CloudJobs:
     def _end_job(self, job_id: str, failure_message: str | None) -> None:
         if self.status is not None:
             self.status.transition(job_id, "finalizing")
-        self.client.end_collector_job(
+        self.client.end_cloud_collector_job(
             job_id,
             (
-                ManagedJobOutcome.SUCCEEDED
+                CloudCollectorJobOutcome.SUCCEEDED
                 if failure_message is None
-                else ManagedJobOutcome.FAILED
+                else CloudCollectorJobOutcome.FAILED
             ),
             failure_message=failure_message,
         )
@@ -434,7 +434,7 @@ class CloudJobs:
             self.status.transition(job_id, "uploading")
         try:
             delivered = result.deliver_staged_files(
-                lambda data: self.client.upload_collector_job_data(job_id, data)
+                lambda data: self.client.upload_cloud_collector_job_data(job_id, data)
             )
         except BloodHoundHTTPError as error:
             if error.code in (404, 409):
@@ -472,7 +472,7 @@ class CloudJobs:
             return
 
         try:
-            self.client.heartbeat_collector_job(job_id)
+            self.client.heartbeat_cloud_collector_job(job_id)
         except Exception as error:  # noqa: BLE001
             # Transient heartbeat failures must not stop collection.
             if isinstance(error, BloodHoundHTTPError) and error.code == 404:

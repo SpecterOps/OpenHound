@@ -185,7 +185,7 @@ def test_file_formatter_selection():
 def test_cloud_mode_writes_structured_file_logs(
     tmp_path, monkeypatch, no_log_format_override
 ):
-    """Managed mode should default rotating file logs to newline-delimited JSON."""
+    """Cloud Collection defaults rotating file logs to newline-delimited JSON."""
     monkeypatch.setenv("OPENHOUND__MANAGED", "true")
     monkeypatch.setenv("RUNTIME__LOG_PATH", str(tmp_path))
     custom_logger = CustomLogger("managed.log", base_path=str(tmp_path))
@@ -217,7 +217,7 @@ def test_cloud_mode_writes_structured_file_logs(
 
 
 def test_explicit_log_format_overrides_cloud_default(tmp_path, monkeypatch):
-    """Operators can retain the existing runtime override in managed mode."""
+    """Operators can override the Cloud Collection log format."""
     monkeypatch.setenv("OPENHOUND__MANAGED", "true")
     monkeypatch.setenv("RUNTIME__LOG_FORMAT", "text")
     monkeypatch.setenv("RUNTIME__LOG_PATH", str(tmp_path))
@@ -616,9 +616,11 @@ def logging_scheduler(configured_logger, monkeypatch):
     scheduler = Service(
         "https://bhe.example.test", "token", "id", "aws", cloud_collection=True
     )
-    monkeypatch.setattr(scheduler.client, "start_collector_job", lambda job_id: None)
     monkeypatch.setattr(
-        scheduler.client, "end_collector_job", lambda *args, **kwargs: None
+        scheduler.client, "start_cloud_collector_job", lambda job_id: None
+    )
+    monkeypatch.setattr(
+        scheduler.client, "end_cloud_collector_job", lambda *args, **kwargs: None
     )
     try:
         yield scheduler
