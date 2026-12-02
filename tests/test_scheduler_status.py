@@ -4,8 +4,10 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from functools import partial
+from queue import Queue
 from threading import Event, Thread
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.request import urlopen
 
 import pytest
@@ -156,6 +158,29 @@ def test_lifecycle_event_payload_and_rotated_token(monkeypatch, event_pod):
         "openhound.specterops.io/job-id": "job",
         "openhound.specterops.io/extension": "aws",
     }
+
+
+def test_late_collection_start_and_draining_event():
+    status = SchedulerStatus()
+    status.events = Mock()
+    attempt = status.reserve("fast-job", "starting")
+    status.release("fast-job")
+    status.reserve("next-job", "starting")
+    queue = Queue()
+    report_worker_phase(queue, attempt, "collecting", job_id="fast-job")
+    queue.put(None)
+    receive_worker_phases(queue, status, "aws")
+    assert status.snapshot()["jobs"]["next-job"]["state"] == "starting"
+    status.request_draining()
+    status.release("next-job")
+    status.report_draining()
+    status.report_draining()
+    started, draining = status.events.emit.call_args_list
+    assert started.args == ("CollectionStarted",)
+    assert started.kwargs["job_id"] == "fast-job"
+    assert started.kwargs["extension"] == "aws"
+    assert draining.args == ("SchedulerDraining",)
+    assert draining.kwargs == {"job_id": "next-job"}
 
 
 def test_event_api_timeout_denial_and_full_queue_are_best_effort(

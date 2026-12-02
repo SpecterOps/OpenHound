@@ -198,17 +198,26 @@ class SchedulerStatus:
         await send({"type": "http.response.body", "body": body})
 
 
-def report_worker_phase(queue: Any, attempt: str, phase: str) -> None:
+def report_worker_phase(
+    queue: Any, attempt: str, phase: str, *, job_id: str | None = None
+) -> None:
     try:
-        queue.put((attempt, phase, datetime.now(UTC)))
+        queue.put((attempt, phase, datetime.now(UTC), job_id))
     except (OSError, EOFError):
         logger.warning("Could not publish worker phase")
 
 
-def receive_worker_phases(queue: Any, status: SchedulerStatus) -> None:
+def receive_worker_phases(
+    queue: Any, status: SchedulerStatus, extension: str | None = None
+) -> None:
     try:
         while (event := queue.get()) is not None:
-            status.worker_phase(*event)
+            attempt, phase, at, job_id = event
+            status.worker_phase(attempt, phase, at)
+            if phase == "collecting" and job_id is not None:
+                status.emit(
+                    "CollectionStarted", job_id=job_id, extension=extension, at=at
+                )
     except (OSError, EOFError):
         logger.warning("Worker phase queue closed unexpectedly")
 
