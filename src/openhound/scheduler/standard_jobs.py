@@ -18,7 +18,7 @@ logger = logging.getLogger("openhound.scheduler.service")
 
 
 class StandardJobs:
-    """Run and check in on jobs for a deployment-managed BHE client."""
+    """Run and check in on jobs for a Standard Collection BHE client."""
 
     def __init__(
         self,
@@ -88,7 +88,7 @@ class StandardJobs:
             "Starting job %s with collector '%s'.", job_id, self.worker.collector_name
         )
         if not isinstance(job_id, int):
-            raise TypeError("Unmanaged job IDs must be integers")
+            raise TypeError("Standard Collection job IDs must be integers")
         self.client.start_job(job_id)
         self.worker.start(
             job_id,
