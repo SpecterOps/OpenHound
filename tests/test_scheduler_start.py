@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from unittest.mock import Mock
 
 import scheduler
 from openhound.config import CloudBHEConfig
@@ -82,6 +83,15 @@ def test_standard_collection_uses_dlt_secrets_without_credential_refresh(monkeyp
         raise AssertionError("Standard Collection must not load AWS credentials")
 
     monkeypatch.setattr(scheduler.config, "is_cloud_collection", lambda: False)
+    monkeypatch.setenv("OPENHOUND_POD_NAME", "standard-collector")
+    monkeypatch.setenv("OPENHOUND_POD_NAMESPACE", "collection")
+    monkeypatch.setenv("OPENHOUND_POD_UID", "pod-uid")
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+    monkeypatch.setenv("KUBERNETES_SERVICE_PORT_HTTPS", "443")
+    publisher = Mock(
+        side_effect=AssertionError("Standard Collection started Event publishing")
+    )
+    monkeypatch.setattr(scheduler, "SchedulerEvents", publisher)
     monkeypatch.setattr(
         scheduler.dlt,
         "config",
@@ -103,6 +113,7 @@ def test_standard_collection_uses_dlt_secrets_without_credential_refresh(monkeyp
 
     scheduler.start()
 
+    publisher.assert_not_called()
     assert started == [
         {
             "bhe_uri": "https://bhe.example",
