@@ -29,7 +29,7 @@ from dlt.extract.incremental import TIncrementalConfig
 from dlt.extract.resource import DltResource, TUnboundDltResource
 from dlt.extract.source import DltSource
 
-from openhound.core.asset import EdgeDef, NodeDef
+from openhound.core.asset import BaseAsset, EdgeDef, NodeDef
 from openhound.core.models.extension import Extension
 
 TResourceFunParams = ParamSpec("TResourceFunParams")
@@ -61,6 +61,7 @@ class OpenHound:
     data_type_contract: Contract
     columns_contract: Contract
     assets: list[Asset]
+    asset_nodes: dict[type[BaseAsset], NodeDef | None]
     nodes: list[NodeDef]
     edges: list[EdgeDef]
 
