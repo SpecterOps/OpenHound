@@ -633,14 +633,14 @@ wheels = [
 
 [[package]]
 name = "faker"
-version = "40.36.0"
+version = "40.63.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/98/d2/026af1e002bbc6df534d1f8262b18ec79a974f928e9290bfbfdfe7c7b2af/faker-40.36.0.tar.gz", hash = "sha256:754048c76c03afa7de83eee8f4bcee3cf668cbb7d995f54a4e9678db7f110308", size = 2025903, upload-time = "2026-07-24T21:11:33.088Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/48/e5/3121da6a4e8721773d787c654a7b3e6901eb7df455ffc6391708794de9c1/faker-40.63.0.tar.gz", hash = "sha256:6c5a09bfb17b3a5fa29f349a2ea86ec5af959df95ec71adc831268adfccc9d62", size = 2041479, upload-time = "2026-11-20T18:16:31.277Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/50/9a/b947ed175ce9a0dcb070ccf3607f0ce8720cfb5ed1a36166a150b2acd5af/faker-40.36.0-py3-none-any.whl", hash = "sha256:82b9497d9cfe017048075bcf969298a74b1b6e39f5e4dad1211085d1133f7b62", size = 2062829, upload-time = "2026-07-24T21:11:31.37Z" },
+    { url = "https://files.pythonhosted.org/packages/76/54/f1a9cf45b52014d221d8ef4b29f13df8e11fbd8dba854a075ac3f3b16dcf/faker-40.63.0-py3-none-any.whl", hash = "sha256:36627c20b575b4138f54b6c21f8703e9ab122fd487aca11319beec2aa6ca7232", size = 2074417, upload-time = "2026-11-20T18:16:29.32Z" },
 ]
 
 [[package]]
@@ -1484,6 +1484,7 @@ dev = [
     { name = "mypy" },
     { name = "openhound", extra = ["notebooks"] },
     { name = "openhound-faker" },
+    { name = "openhound-sample" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "ruff" },
@@ -1537,6 +1538,7 @@ dev = [
     { name = "mypy", specifier = ">=1.19.1" },
     { name = "openhound", extras = ["notebooks"] },
     { name = "openhound-faker", specifier = "==0.0.6" },
+    { name = "openhound-sample", specifier = "==0.0.3" },
     { name = "pre-commit", specifier = ">=4.5.1" },
     { name = "pytest", specifier = ">=9.0.1" },
     { name = "ruff", specifier = ">=0.15.4" },
@@ -1593,6 +1595,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f5/3f/2a10b437e8f86ccaed43166cd93b60ee4acab34925d06280f4ab62e3a13c/openhound_okta-0.15.0.tar.gz", hash = "sha256:1d8a8036dfee243a69e39b10520760034232202369c0a056a353d90c8d136849", size = 757387, upload-time = "2026-10-29T14:37:09.839Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/0b/cd/bd37a8b88db1098e48ec17c3752af43add1074ec4cb0977cadf01f0bf121/openhound_okta-0.15.0-py3-none-any.whl", hash = "sha256:8d68f44410bd8947c55789536f923924ab6090b5231d4e99160ac9162ce00201", size = 160476, upload-time = "2026-10-29T14:37:08.685Z" },
+]
+
+[[package]]
+name = "openhound-sample"
+version = "0.0.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "faker" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b2/80/16dc0538843e0333ae681e687728ef8d4fa1d3f101c2487d0e594d8a83ac/openhound_sample-0.0.3.tar.gz", hash = "sha256:61ee5a7838067842836c771ca624511c3b64e3ec2687b4542317dac511aba762", size = 3460952, upload-time = "2026-11-24T13:40:59.97Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/81/a0/07c5d2ea201062a17f6080d8bd4d00859272d96945a0f22364f6bacd11b5/openhound_sample-0.0.3-py3-none-any.whl", hash = "sha256:fb4b25200c792b8b05002569fe2132867ce5cff4b5f644d5d966f91f942389b2", size = 10754, upload-time = "2026-11-24T13:40:59.091Z" },
 ]
 
 [[package]]
