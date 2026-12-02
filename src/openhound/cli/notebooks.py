@@ -28,7 +28,7 @@ class NotebookConfig(BaseModel):
 
     @property
     def marimo_url(self) -> str:
-        return f"http://{self.host}:{self.port}/?access_token={self.token}"
+        return f"http://{str(self.host.ip)}:{self.port}/?access_token={self.token}"
 
     @property
     def notebook_path(self) -> Path:
