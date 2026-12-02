@@ -118,8 +118,9 @@ class Service:
         after_poll = False
         try:
             self.jobs.on_start()
-            if self.status is not None:
+            if self.status is not None and not self._stopping:
                 self.status.start()
+                self.status.emit("SchedulerReady")
             while not self._stopping:
                 self._poll()
                 if self._stopping:
