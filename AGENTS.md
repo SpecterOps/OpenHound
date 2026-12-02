@@ -1,13 +1,15 @@
 # Repository guidance
 
-## Managed collector job queue API
+## Collection modes
 
-Managed collector job queue endpoints must use `/api/v2/collie-job-queue` in
-public URL paths. Do not use `collector` in this endpoint path: ad blockers may
-block URLs containing that term. This applies to all managed queue operations.
-This URL naming requirement does not change internal terminology. Keep names
-such as `CollectorJob`, collector-related Python identifiers, job keys, models,
-and database concepts unchanged unless a separate requirement calls for it.
+Use **Standard Collection** and **Cloud Collection** when referring to
+OpenHound's collection modes. Standard Collection is the default and uses BHE
+client jobs (`Job` in OpenHound). Cloud Collection uses the BHE collector job
+queue (`CollectorJob` in OpenHound). Use explicit names for Cloud Collection
+client methods, such as `claim_cloud_collector_job`.
+
+Public Cloud Collection queue URLs must use `/api/v2/collie-job-queue`. The
+`collie` spelling avoids ad blockers that may block URLs containing `collector`.
 
 ## BloodHound API contracts
 
