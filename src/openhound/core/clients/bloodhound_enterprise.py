@@ -64,7 +64,7 @@ MANAGED_JOB_CLAIM_READ_TIMEOUT_SECONDS = 20
 T = TypeVar("T")
 
 
-def _safe_collector_request_error(error: Exception) -> Exception:
+def _safe_cloud_collection_request_error(error: Exception) -> Exception:
     """Preserve actionable status/type without exposing provider response content."""
     if isinstance(error, BloodHoundHTTPError):
         return BloodHoundHTTPError("Cloud Collection request failed", error.code)
@@ -163,7 +163,7 @@ class BloodHoundEnterprise(BloodHound):
                 "Cloud Collection job queue request failed.",
                 extra={"endpoint": path, "job_key": job_key},
             )
-            raise _safe_collector_request_error(error) from None
+            raise _safe_cloud_collection_request_error(error) from None
         try:
             return CollectorJobsAvailable.model_validate(response.json())
         except (ValueError, TypeError, KeyError):
@@ -206,7 +206,7 @@ class BloodHoundEnterprise(BloodHound):
                     },
                 )
                 if not retryable or attempt == MANAGED_JOB_CLAIM_MAX_ATTEMPTS:
-                    raise _safe_collector_request_error(error) from None
+                    raise _safe_cloud_collection_request_error(error) from None
                 time.sleep(MANAGED_JOB_CLAIM_RETRY_DELAY_SECONDS)
                 continue
             try:
@@ -326,7 +326,7 @@ class BloodHoundEnterprise(BloodHound):
                 )
 
                 if not retryable or attempt == MANAGED_JOB_END_MAX_ATTEMPTS:
-                    raise _safe_collector_request_error(error) from None
+                    raise _safe_cloud_collection_request_error(error) from None
 
                 logger.debug(
                     "Retrying Cloud Collection job end request in %s seconds.",
