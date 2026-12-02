@@ -657,7 +657,7 @@ class CloudJobs:
             if failure_message is None
             else CloudCollectorJobOutcome.FAILED
         )
-        self.client.end_cloud_collector_job(
+        acknowledged = self.client.end_cloud_collector_job(
             job_id,
             outcome,
             failure_message=failure_message,
@@ -665,6 +665,13 @@ class CloudJobs:
             dispatch=partial(self._send_end_request, job_id),
         )
         self.next_heartbeat_at = None
+        if acknowledged and self.status is not None and failure_message is None:
+            self.status.emit(
+                "CollectionSucceeded",
+                job_id=job_id,
+                extension=self.worker.collector_name,
+                note="Collection completed",
+            )
 
     def _send_end_request(
         self, job_id: str, send: Callable[[], requests.Response]
