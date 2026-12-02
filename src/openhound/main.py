@@ -1,3 +1,4 @@
+from importlib.util import find_spec
 from pathlib import Path
 
 import openhound.core.logging  # noqa: F401
@@ -21,6 +22,10 @@ app.add_typer(create_app, name="create")
 app.add_typer(saved_searches, name="searches")
 app.add_typer(privilege_zone, name="rules")
 app.add_typer(runs, name="runs")
+if find_spec("marimo") is not None:
+    from openhound.cli.notebooks import notebooks_app
+
+    app.add_typer(notebooks_app, name="notebooks")
 
 if __name__ == "__main__":
     app()
