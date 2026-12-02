@@ -51,11 +51,11 @@ def _():
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    # OpenHound Pipeline Dashboard
+    # OpenHound Collection Explorer
 
-    Inspect recent OpenHound collection runs and preview the OpenGraph representation of collected resources.
+    Explore locally collected OpenHound data, review collection timings, and estimate how many graph nodes each resource may produce. Select a collection pipeline to begin.
 
-    Select a completed `*_collect` pipeline and choose a schema + resource table to inspect. The matching OpenHound extension is selected automatically from the schema name. For extensions that use lookup data during conversion, run `preprocess` first so `lookup.duckdb` is available.
+    Node previews use the installed collector's conversion logic. Results may differ if the collector version has changed since collection.
     """)
 
 
@@ -63,6 +63,15 @@ def _(mo):
 def _(Path):
     DEFAULT_PIPELINE_PATH = Path("~/.dlt/pipelines").expanduser()
     return (DEFAULT_PIPELINE_PATH,)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Select a collection
+
+    Choose a collection pipeline stored in `~/.dlt/pipelines`. The dashboard reads existing collection data; it does not start a new collection.
+    """)
 
 
 @app.cell
@@ -154,19 +163,24 @@ def _(
     pipeline_success,
     selected_pipeline,
 ):
-    trace_title = mo.md(f"## Pipeline Overview: `{selected_pipeline.value}`")
+    trace_title = mo.md(f"## Latest collection run: `{selected_pipeline.value}`")
     pipeline_destination = mo.stat(
         value=dlt_pipeline.destination.destination_type, label="Destination"
     )
     pipeline_status = mo.stat(
         value="Success" if pipeline_success else "Failed", label="Status"
     )
-    last_dataset = mo.stat(value=dlt_pipeline.dataset_name, label="Last dataset")
+    last_dataset = mo.stat(value=dlt_pipeline.dataset_name, label="Dataset")
     pipeline_basic_state = mo.hstack(
         [pipeline_status, last_dataset, pipeline_destination], gap="2rem"
     )
     pipeline_basic_stats = mo.vstack(
-        [trace_title, pipeline_basic_state, pipeline_duration_chart]
+        [
+            trace_title,
+            mo.md("Status and timings describe the latest recorded pipeline execution. The chart shows time spent extracting, normalizing, and loading collection data—not preprocessing or OpenGraph conversion."),
+            pipeline_basic_state,
+            pipeline_duration_chart,
+        ]
     )
     pipeline_basic_stats
 
@@ -183,6 +197,14 @@ def _(dlt_pipeline, mo):
         allow_select_none=False,
     )
     return (selected_schema,)
+
+
+@app.cell(hide_code=True)
+def _(mo, selected_schema):
+    mo.vstack([
+        mo.md("### Dataset schema\n\nChoose the schema to use for resource counts and previews."),
+        selected_schema,
+    ])
 
 
 @app.cell
@@ -205,35 +227,31 @@ def _(dlt_pipeline, mo, selected_schema):
     return dataset_tables, dlt_dataset, selected_table
 
 
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Resources and estimated nodes
+
+    Resource row counts cover the currently stored dataset. For resources whose asset decorator declares a node, each row contributes one estimated node.
+
+    These are estimates, not conversion results: filtering, validation, and duplicate node IDs can change the final count. Registered assets with no node declaration contribute zero estimated nodes.
+    """)
+
+
 @app.cell
-def _(
-    dataset_tables,
-    dlt_dataset,
-    dlt_pipeline,
-    mo,
-    pl,
-    selected_extension,
-    selected_schema,
-    table_to_asset,
-):
-    _schema = dlt_pipeline.schemas[selected_schema.value]
-    _resource_tables = [
-        _table for _table in dataset_tables
-        if not _schema.tables[_table].get("parent")
-    ]
+def _(dataset_tables, dlt_dataset, mo, pl, selected_extension, table_to_asset):
     _row_counts = {}
     _count_error = None
-    if _resource_tables:
-        try:
-            _row_counts = {
-                _row["table_name"]: _row["row_count"]
-                for _row in dlt_dataset.row_counts(table_names=_resource_tables).arrow().to_pylist()
-            }
-        except Exception as _exc:  # noqa: BLE001 - keep the dashboard usable if the destination is unavailable
-            _count_error = str(_exc)
+    try:
+        _row_counts = {
+            _row["table_name"]: _row["row_count"]
+            for _row in dlt_dataset.row_counts(table_names=dataset_tables).arrow().to_pylist()
+        }
+    except Exception as _exc:  # noqa: BLE001 - keep the dashboard usable if the destination is unavailable
+        _count_error = str(_exc)
 
     _rows = []
-    for _table in _resource_tables:
+    for _table in dataset_tables:
         _asset = table_to_asset.get(_table)
         _mapped = _asset in selected_extension.asset_nodes
         _node = selected_extension.asset_nodes.get(_asset)
@@ -256,13 +274,11 @@ def _(
     _partial = any(_row["Estimated nodes"] is None for _row in _rows)
     _estimated = sum(_row["Estimated nodes"] or 0 for _row in _rows)
     mo.vstack([
-        mo.md("## Resource node estimates"),
         mo.hstack([
             mo.stat(value=sum(_row["Node declared"] == "Yes" for _row in _rows), label="Node-producing resources"),
             mo.stat(value=f"{_estimated:,}", label="Partial estimate" if _partial else "Estimated nodes"),
         ]),
         mo.ui.table(resource_node_metrics, selection=None),
-        mo.md("Current dataset assumes one node per row for resources declaring a node. Conversion filtering, deduplication, and validation may change the actual output."),
         mo.callout(f"Resource row counts unavailable: {_count_error}", kind="warn") if _count_error else mo.md(""),
     ])
 
@@ -270,22 +286,23 @@ def _(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ## Dataset preview
-    Select a dataset and table to inspect the resource schema and show a preview of the collected resources
+    ## Inspect a collected resource
+
+    Choose a resource table in the selected schema to inspect. The dashboard matches an installed OpenHound extension using the schema name, falling back to the dataset name.
     """)
 
 
 @app.cell
 def _(matched_extension_stat, mo, selected_schema, selected_table):
     context_message = (
-        f"Inspecting `{selected_schema.value}.{selected_table.value}` with extension `{selected_schema.value}`."
+        f"Inspecting `{selected_schema.value}.{selected_table.value}`."
         if selected_schema.value and selected_table.value
         else "Select a schema and table to inspect collected resources."
     )
     data_filters = mo.vstack(
         [
             mo.hstack(
-                [selected_schema, selected_table, matched_extension_stat],
+                [selected_table, matched_extension_stat],
                 gap=1,
                 widths="equal",
             ),
@@ -299,8 +316,9 @@ def _(matched_extension_stat, mo, selected_schema, selected_table):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ### Data preview
-    Select a sample count to preview the collected resources and the OpenGraph representation.
+    ### Choose a preview sample
+
+    Choose how many randomly sampled rows to inspect, up to 100. The same sample is used for both the collected-row and node previews. Changing the sample size does not affect the node estimates above.
     """)
 
 
@@ -369,7 +387,9 @@ def _(mo, sample_count):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    #### Raw resource
+    ### Collected resource rows
+
+    These rows show the resource data stored by the collection pipeline, before OpenGraph conversion.
     """)
 
 
@@ -411,6 +431,22 @@ def _(dlt_pipeline, selected_extension, selected_schema):
     return (table_to_asset,)
 
 
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### OpenGraph node preview
+
+    Each sampled row is validated against its registered asset model and converted using `as_node`. Rows that produce no node are omitted. Node properties appear as `prop_*` columns. Edges are not shown.
+    """)
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **Lookup requirements:** Some collectors require preprocessed lookup data to resolve node properties. Run preprocessing for the collection first and launch this dashboard from the directory containing the corresponding `lookup.duckdb`. Row counts and raw previews do not require lookup data.
+    """)
+
+
 @app.cell
 def _(DEFAULT_LOOKUP_FILE, duckdb, mo, selected_extension):
     lookup_session = None
@@ -424,13 +460,6 @@ def _(DEFAULT_LOOKUP_FILE, duckdb, mo, selected_extension):
                 kind="warn",
             )
     return (lookup_session,)
-
-
-@app.cell(hide_code=True)
-def _(mo):
-    mo.md(r"""
-    #### As node
-    """)
 
 
 @app.cell
