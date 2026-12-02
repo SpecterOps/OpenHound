@@ -1,9 +1,13 @@
+import signal
 from contextlib import nullcontext
+from threading import Event
 from unittest.mock import Mock
 
 import scheduler
 from openhound.config import CloudBHEConfig
 from openhound.core.clients.bhe_credentials import BHECredentials
+from openhound.scheduler.service import Service
+from openhound.scheduler.status import SchedulerStatus
 
 
 def test_cloud_collection_loads_aws_secret_before_starting_service(monkeypatch):
@@ -125,3 +129,42 @@ def test_standard_collection_uses_dlt_secrets_without_credential_refresh(monkeyp
         },
         "started",
     ]
+
+
+def test_service_reports_ready_and_draining(monkeypatch):
+    monkeypatch.setattr(signal, "signal", Mock())
+    service = Service.__new__(Service)
+    service.status = SchedulerStatus()
+    service.status.events = Mock()
+    service.exit = False
+    service.mode_name = "Cloud Collection"
+    service.bhe_uri = "https://bhe.example"
+    service.interval = 30
+    service.worker = Mock()
+    service.jobs = Mock()
+    service.jobs.drain_once.return_value = None
+
+    draining_reported = Event()
+
+    def emit(reason, **details):
+        if reason == "SchedulerDraining":
+            draining_reported.set()
+
+    service.status.events.emit.side_effect = emit
+
+    def poll(_):
+        service.status.reserve("active-job", "uploading")
+        service._exit_handler(signal.SIGTERM, None)
+        assert draining_reported.wait(2)
+        service.status.release("active-job")
+        return 0
+
+    service.jobs.poll.side_effect = poll
+    with service.status.watch_draining():
+        service.start()
+
+    assert [call.args[0] for call in service.status.events.emit.call_args_list] == [
+        "SchedulerReady",
+        "SchedulerDraining",
+    ]
+    assert service.status.events.emit.call_args.kwargs == {"job_id": "active-job"}

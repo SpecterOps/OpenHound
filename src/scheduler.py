@@ -44,14 +44,14 @@ def _start_cloud_collection() -> None:
     status = SchedulerStatus()
 
     def request_shutdown(signum, frame):
-        status.draining = True
+        status.request_draining()
 
     signals = (signal.SIGINT, signal.SIGTERM)
     previous = {sig: signal.signal(sig, request_shutdown) for sig in signals}
     try:
         with SchedulerEvents(status.instance_id) as events:
             status.events = events
-            with serve_status(status):
+            with status.watch_draining(), serve_status(status):
                 bhe_uri = dlt.config["destination.bloodhoundenterprise.url"]
                 collector_name = dlt.config[
                     "destination.bloodhoundenterprise.collector_name"

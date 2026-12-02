@@ -82,7 +82,7 @@ class Service:
     def _exit_handler(self, sig: int, frame) -> None:
         self.exit = True
         if self.status is not None:
-            self.status.draining = True
+            self.status.request_draining()
         logger.warning(f"Received signal {sig}, shutting down gracefully.")
 
     def _poll(self) -> None:
@@ -92,7 +92,8 @@ class Service:
         """Stop discovery and let the job handler decide when draining is done."""
         self.exit = True
         if self.status is not None:
-            self.status.draining = True
+            self.status.request_draining()
+            self.status.report_draining()
         logger.info("Collection service stopping.")
         try:
             # The handler returns the delay before its next drain attempt, or None when done.

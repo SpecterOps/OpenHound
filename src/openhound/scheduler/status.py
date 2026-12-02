@@ -38,14 +38,44 @@ class ActiveJob:
 class SchedulerStatus:
     def __init__(self) -> None:
         self.instance_id = str(uuid4())
-        self.draining = False
+        self._drain_request: tuple[str | None] | None = None
         self.events: SchedulerEvents | None = None
+        self._draining_reported = False
         self._started = False
         self._job: ActiveJob | None = None
         self._lock = Lock()
 
+    @property
+    def draining(self) -> bool:
+        return self._drain_request is not None
+
+    def request_draining(self) -> None:
+        # The signal handler can interrupt the scheduler while it holds _lock.
+        if self._drain_request is None:
+            job = self._job
+            self._drain_request = (job.job_id if job is not None else None,)
+
+    @contextmanager
+    def watch_draining(self) -> Iterator[None]:
+        stopped = Event()
+
+        def watch() -> None:
+            while not self.draining:
+                if stopped.wait(0.05):
+                    return
+            self.report_draining()
+
+        watcher = Thread(target=watch, name="scheduler-draining", daemon=True)
+        watcher.start()
+        try:
+            yield
+        finally:
+            stopped.set()
+            watcher.join()
+            self.report_draining()
+
     def wait_for_shutdown(self, seconds: float) -> bool:
-        # Signal handlers only set a flag, including when they interrupt a wait.
+        # Check for a shutdown request without waiting for the next poll.
         deadline = time.monotonic() + seconds
         while not self.draining:
             remaining = deadline - time.monotonic()
@@ -61,6 +91,14 @@ class SchedulerStatus:
     def emit(self, reason: str, **details: Any) -> None:
         if self.events is not None:
             self.events.emit(reason, **details)
+
+    def report_draining(self) -> None:
+        with self._lock:
+            if self._drain_request is None or self._draining_reported:
+                return
+            self._draining_reported = True
+            (job_id,) = self._drain_request
+        self.emit("SchedulerDraining", job_id=job_id)
 
     def reserve(self, job_id: str, state: str) -> str | None:
         with self._lock:

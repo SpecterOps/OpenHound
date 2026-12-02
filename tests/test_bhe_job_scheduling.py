@@ -3372,7 +3372,7 @@ def test_cloud_scheduler_stops_reconciliation_at_drain_deadline(
     with pytest.raises(CloudJobProcessingError):
         service.jobs._poll_cloud_jobs()
     assert service.status.snapshot()["occupied_slots"] == 1
-    service.status.draining = True
+    service.status.request_draining()
     clock = SimpleNamespace(monotonic=lambda: now, sleep=wait)
     monkeypatch.setattr(scheduler_service, "time", clock)
     monkeypatch.setattr(cloud_jobs, "time", clock)
