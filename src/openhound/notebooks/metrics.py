@@ -7,7 +7,7 @@
 
 import marimo
 
-__generated_with = "0.23.16"
+__generated_with = "0.26.0"
 app = marimo.App(width="medium")
 
 
@@ -57,7 +57,6 @@ def _(mo):
 
     Select a completed `*_collect` pipeline and choose a schema + resource table to inspect. The matching OpenHound extension is selected automatically from the schema name. For extensions that use lookup data during conversion, run `preprocess` first so `lookup.duckdb` is available.
     """)
-    return
 
 
 @app.cell
@@ -130,7 +129,6 @@ def _(dataclass, datetime, dlt_pipeline, pl):
 @app.cell
 def _(last_trace, load_package_status_labels):
     _ = load_package_status_labels(last_trace)
-    return
 
 
 @app.cell
@@ -171,7 +169,6 @@ def _(
         [trace_title, pipeline_basic_state, pipeline_duration_chart]
     )
     pipeline_basic_stats
-    return
 
 
 @app.cell
@@ -205,7 +202,69 @@ def _(dlt_pipeline, mo, selected_schema):
         full_width=True,
         allow_select_none=False,
     )
-    return (selected_table,)
+    return dataset_tables, dlt_dataset, selected_table
+
+
+@app.cell
+def _(
+    dataset_tables,
+    dlt_dataset,
+    dlt_pipeline,
+    mo,
+    pl,
+    selected_extension,
+    selected_schema,
+    table_to_asset,
+):
+    _schema = dlt_pipeline.schemas[selected_schema.value]
+    _resource_tables = [
+        _table for _table in dataset_tables
+        if not _schema.tables[_table].get("parent")
+    ]
+    _row_counts = {}
+    _count_error = None
+    if _resource_tables:
+        try:
+            _row_counts = {
+                _row["table_name"]: _row["row_count"]
+                for _row in dlt_dataset.row_counts(table_names=_resource_tables).arrow().to_pylist()
+            }
+        except Exception as _exc:  # noqa: BLE001 - keep the dashboard usable if the destination is unavailable
+            _count_error = str(_exc)
+
+    _rows = []
+    for _table in _resource_tables:
+        _asset = table_to_asset.get(_table)
+        _mapped = _asset in selected_extension.asset_nodes
+        _node = selected_extension.asset_nodes.get(_asset)
+        _count = _row_counts.get(_table)
+        _rows.append({
+            "Resource": _table,
+            "Node declared": ("Yes" if _node is not None else "No") if _mapped else "Unmapped",
+            "Node kind": _node.kind if _node is not None else None,
+            "Resource rows": _count,
+            "Estimated nodes": (_count if _node is not None else 0) if _mapped else None,
+        })
+
+    resource_node_metrics = pl.DataFrame(_rows, schema={
+        "Resource": pl.String,
+        "Node declared": pl.String,
+        "Node kind": pl.String,
+        "Resource rows": pl.Int64,
+        "Estimated nodes": pl.Int64,
+    })
+    _partial = any(_row["Estimated nodes"] is None for _row in _rows)
+    _estimated = sum(_row["Estimated nodes"] or 0 for _row in _rows)
+    mo.vstack([
+        mo.md("## Resource node estimates"),
+        mo.hstack([
+            mo.stat(value=sum(_row["Node declared"] == "Yes" for _row in _rows), label="Node-producing resources"),
+            mo.stat(value=f"{_estimated:,}", label="Partial estimate" if _partial else "Estimated nodes"),
+        ]),
+        mo.ui.table(resource_node_metrics, selection=None),
+        mo.md("Current dataset assumes one node per row for resources declaring a node. Conversion filtering, deduplication, and validation may change the actual output."),
+        mo.callout(f"Resource row counts unavailable: {_count_error}", kind="warn") if _count_error else mo.md(""),
+    ])
 
 
 @app.cell(hide_code=True)
@@ -214,7 +273,6 @@ def _(mo):
     ## Dataset preview
     Select a dataset and table to inspect the resource schema and show a preview of the collected resources
     """)
-    return
 
 
 @app.cell
@@ -236,7 +294,6 @@ def _(matched_extension_stat, mo, selected_schema, selected_table):
         gap=1,
     )
     data_filters
-    return
 
 
 @app.cell(hide_code=True)
@@ -245,21 +302,16 @@ def _(mo):
     ### Data preview
     Select a sample count to preview the collected resources and the OpenGraph representation.
     """)
-    return
 
 
 @app.cell
-def _(Path, dlt_pipeline, os, pl, selected_table):
+def _(dlt_dataset, dlt_pipeline, os, pl, selected_table):
     last_load_info = dlt_pipeline.last_trace.last_load_info.asdict()
     last_fs_destination = last_load_info["destination_displayable_credentials"]
     os.environ["BUCKET_URL"] = last_fs_destination
-
-    dataset_path = (
-        Path(last_fs_destination.replace("file://", ""))
-        / dlt_pipeline.dataset_name
-        / selected_table.value
-    )
-    table_df = pl.read_delta(dataset_path)
+    table_df = pl.from_arrow(
+        dlt_dataset.table(selected_table.value).arrow()
+    )   
     return (table_df,)
 
 
@@ -312,7 +364,6 @@ def _(mo, table_df):
 @app.cell
 def _(mo, sample_count):
     mo.hstack([sample_count], widths="equal")
-    return
 
 
 @app.cell(hide_code=True)
@@ -320,7 +371,6 @@ def _(mo):
     mo.md(r"""
     #### Raw resource
     """)
-    return
 
 
 @app.cell
@@ -340,12 +390,23 @@ def _(collector_options, matched_extension_name, mo):
 
 
 @app.cell
-def _(selected_extension):
+def _(dlt_pipeline, selected_extension, selected_schema):
     extension_dlt_resources = selected_extension.dlt_resources
-    table_to_asset = {
-        resource.table_name: resource.validator.model
+    _schema = dlt_pipeline.schemas[selected_schema.value]
+    _resource_assets = {
+        resource.name: resource.validator.model
         for resource in extension_dlt_resources
         if resource.validator and resource.validator.model in selected_extension.assets
+    }
+    _table_assets = {
+        _schema.naming.normalize_table_identifier(resource.table_name): resource.validator.model
+        for resource in extension_dlt_resources
+        if resource.validator and resource.validator.model in selected_extension.assets
+        and isinstance(resource.table_name, str)
+    }
+    table_to_asset = {
+        _table: _resource_assets.get(_details.get("resource"), _table_assets.get(_table))
+        for _table, _details in _schema.tables.items()
     }
     return (table_to_asset,)
 
@@ -370,7 +431,6 @@ def _(mo):
     mo.md(r"""
     #### As node
     """)
-    return
 
 
 @app.cell
@@ -419,7 +479,6 @@ def _(
 
     as_node_df = pl.DataFrame(node_preview_rows)
     as_node_df
-    return
 
 
 if __name__ == "__main__":
