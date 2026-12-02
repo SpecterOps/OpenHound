@@ -174,6 +174,18 @@ class BloodHound(BloodHoundClient):
         extra_headers: dict[str, str] | None = None,
         timeout: tuple[float, float] | None = None,
     ):
+        return self._request(
+            method=method,
+            path=path,
+            headers=self._signed_headers(method, path, body),
+            body=body,
+            extra_headers=extra_headers,
+            timeout=timeout,
+        )
+
+    def _signed_headers(
+        self, method: str, path: str, body: bytes | BinaryIO | None
+    ) -> dict[str, str]:
         # HMAC Part 1
         digester = hmac.new(self.token_key.encode(), None, hashlib.sha256)
         digester.update(f"{method}{path}".encode())
@@ -199,21 +211,13 @@ class BloodHound(BloodHoundClient):
                 body.seek(position)
 
         sig = base64.b64encode(digester.digest()).decode()
-        headers = {
+        return {
             "User-Agent": self.user_agent,
             "Authorization": f"bhesignature {self.token_id}",
             "RequestDate": datetime_formatted,
             "Signature": sig,
             "Content-Type": "application/json",
         }
-        return self._request(
-            method=method,
-            path=path,
-            headers=headers,
-            body=body,
-            extra_headers=extra_headers,
-            timeout=timeout,
-        )
 
 
 class BloodHoundJWT(BloodHoundClient):
