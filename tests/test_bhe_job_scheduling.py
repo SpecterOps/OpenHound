@@ -12,6 +12,7 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -43,14 +44,19 @@ from openhound.core.clients.models.jobs import (
     ManagementOperationType,
 )
 from openhound.core.models.graph import Graph
+from openhound.scheduler import managed_jobs, standard_jobs
 from openhound.scheduler import service as scheduler_service
+from openhound.scheduler import worker as scheduler_worker
 from openhound.scheduler.configuration import ManagedConfigurationError
-from openhound.scheduler.service import (
-    ExtensionNotFoundError,
+from openhound.scheduler.managed_jobs import (
     ManagedJobProcessingError,
     ManagedRuntimeUnavailableError,
+)
+from openhound.scheduler.service import Service
+from openhound.scheduler.status import SchedulerStatus
+from openhound.scheduler.worker import (
+    ExtensionNotFoundError,
     Result,
-    Service,
     _subprocess_collect,
 )
 
@@ -104,6 +110,7 @@ def mock_bloodhound_api():
     )
     app.state.collector_job_queue_error_status = None
     app.state.client_update_payload = None
+    app.state.ingest_requests = 0
     app.state.ingested_edges = 0
     app.state.management_operations = []
     app.state.management_available_requests = 0
@@ -175,8 +182,8 @@ def mock_bloodhound_api():
             if app.state.collector_job_active_id not in (None, job_id):
                 return Response("raw-provider-secret", status_code=409)
             if (
-                    app.state.collector_job_active_id == job_id
-                    and app.state.collector_job_claim_response["status"] == "running"
+                app.state.collector_job_active_id == job_id
+                and app.state.collector_job_claim_response["status"] == "running"
             ):
                 return Response("raw-provider-secret", status_code=409)
             app.state.collector_job_active_id = job_id
@@ -218,12 +225,12 @@ def mock_bloodhound_api():
             job = app.state.collector_job_claim_response
             if job["status"] != "running":
                 if job["status"] != "claimed" or datetime.fromisoformat(
-                        job["claim_expires_at"]
+                    job["claim_expires_at"]
                 ) <= datetime.now(UTC):
                     return Response("raw-provider-secret", status_code=409)
                 job["status"] = "running"
                 job["claim_expires_at"] = (
-                        datetime.now(UTC) + timedelta(minutes=15)
+                    datetime.now(UTC) + timedelta(minutes=15)
                 ).isoformat()
         return Response(status_code=200)
 
@@ -236,6 +243,7 @@ def mock_bloodhound_api():
 
     @app.post("/api/v2/ingest")
     async def ingest(request: Request):
+        app.state.ingest_requests += 1
         body = await request.body()
         decompressed = gzip.decompress(body)
         app.state.ingested_edge_properties.extend(
@@ -349,14 +357,9 @@ def mock_bloodhound_api():
 
 
 @pytest.fixture
-def mock_service(mock_bloodhound_api, monkeypatch):
+def make_service(mock_bloodhound_api, monkeypatch, request):
+    """Build either scheduler mode with the same fake BHE API and executor."""
     monkeypatch.setattr(bloodhound.openhound, "__version__", "0.3.0rc1")
-    """Patches requests.requests so that our mocked BloodHound API will be used for testing the service.
-
-    Args:
-        mock_bloodhound_api (TestClient): A TestClient instance for the mocked BloodHound API.
-        monkeypatch (pytest.MonkeyPatch): A pytest fixture for monkeypatching.
-    """
 
     class DummyExecutor:
         def __init__(self, *args, **kwargs):
@@ -389,20 +392,39 @@ def mock_service(mock_bloodhound_api, monkeypatch):
         raise AssertionError(f"Unhandled method: {method}")
 
     monkeypatch.setattr("requests.request", mock_request)
-    monkeypatch.setattr(scheduler_service, "ProcessPoolExecutor", DummyExecutor)
+    monkeypatch.setattr(scheduler_worker, "ProcessPoolExecutor", DummyExecutor)
     monkeypatch.setattr(
-        scheduler_service.openhound_logging,
+        scheduler_worker.openhound_logging,
         "WorkerLogRouter",
-        lambda context: SimpleNamespace(queue=None, close=lambda: None),
+        lambda context: SimpleNamespace(
+            queue=None, manager=SimpleNamespace(Queue=Queue), close=lambda: None
+        ),
     )
 
-    return Service(
-        bhe_uri="http://localhost:8000",
-        token_key="test-key",
-        token_id="test-id",
-        collector_name="openhound-sample",
-        managed=False,
-    )
+    def create(*, managed=False, status=None):
+        service = Service(
+            bhe_uri="http://localhost:8000",
+            token_key="test-key",
+            token_id="test-id",
+            collector_name="openhound-sample",
+            managed=managed,
+            status=status,
+        )
+        if status is not None:
+            request.addfinalizer(service.worker.close)
+        return service
+
+    return create
+
+
+@pytest.fixture
+def mock_service(make_service):
+    return make_service()
+
+
+@pytest.fixture
+def mock_managed_service(make_service):
+    return make_service(managed=True)
 
 
 def test_client_update_sends_metadata(mock_service, mock_bloodhound_api, monkeypatch):
@@ -426,28 +448,31 @@ def test_client_update_sends_metadata(mock_service, mock_bloodhound_api, monkeyp
 
 @pytest.mark.parametrize("managed", [False, True])
 def test_scheduler_start_routes_requests_by_mode(
-        mock_service, mock_bloodhound_api, monkeypatch, managed
+    make_service, mock_bloodhound_api, monkeypatch, caplog, managed
 ):
-    mock_service.managed = managed
+    service = make_service(managed=managed)
     state = mock_bloodhound_api.app.state
     monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
 
     def next_poll(seconds):
-        assert seconds == mock_service.interval
-        mock_service.exit = True
-        if mock_service.future is not None:
-            mock_service.future.set_result(Result({}, mock_service.job_running))
+        assert seconds == service.interval
+        service.exit = True
+        if service.worker.future is not None:
+            service.worker.future.set_result(Result({}, service.worker.job_running))
 
     monkeypatch.setattr(scheduler_service.time, "sleep", next_poll)
 
-    mock_service.start()
+    with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
+        service.start()
 
     if managed:
+        assert "Cloud Collection service started" in caplog.text
         assert state.client_update_payload is None
         assert state.management_available_requests == 0
         assert len(state.collector_job_queue_requests) == 1
         assert state.jobs_available_requests == state.jobs_current_requests == 0
     else:
+        assert "Standard Collection service started" in caplog.text
         assert state.client_update_payload is not None
         assert state.management_available_requests == 1
         assert state.collector_job_queue_requests == []
@@ -611,30 +636,30 @@ def test_client_update_uses_unknown_when_ip_lookup_fails(
     ("outcome", "failure_message", "metadata", "expected_body"),
     [
         (
-                ManagedJobOutcome.SUCCEEDED,
-                None,
-                None,
-                {"outcome": "succeeded"},
+            ManagedJobOutcome.SUCCEEDED,
+            None,
+            None,
+            {"outcome": "succeeded"},
         ),
         (
-                ManagedJobOutcome.FAILED,
-                "Collection failed",
-                {"phase": "collect"},
-                {
-                    "outcome": "failed",
-                    "failure_message": "Collection failed",
-                    "metadata": {"phase": "collect"},
-                },
+            ManagedJobOutcome.FAILED,
+            "Collection failed",
+            {"phase": "collect"},
+            {
+                "outcome": "failed",
+                "failure_message": "Collection failed",
+                "metadata": {"phase": "collect"},
+            },
         ),
     ],
 )
 def test_end_managed_job_sends_managed_outcome(
-        mock_service,
-        mock_bloodhound_api,
-        outcome,
-        failure_message,
-        metadata,
-        expected_body,
+    mock_service,
+    mock_bloodhound_api,
+    outcome,
+    failure_message,
+    metadata,
+    expected_body,
 ):
     mock_service.client.end_managed_job(
         "collector-job-123",
@@ -649,7 +674,7 @@ def test_end_managed_job_sends_managed_outcome(
 
 
 def test_start_and_heartbeat_collector_job_use_bodyless_requests(
-        mock_service, mock_bloodhound_api
+    mock_service, mock_bloodhound_api
 ):
     job_id = "e0d43dbd-2cdf-4d68-9a81-2f95cd58a92f"
     mock_service.client.start_collector_job(job_id)
@@ -662,7 +687,7 @@ def test_start_and_heartbeat_collector_job_use_bodyless_requests(
 
 
 def test_start_and_heartbeat_collector_job_use_bounded_timeouts(
-        mock_service, monkeypatch
+    mock_service, monkeypatch
 ):
     requests_sent = []
     monkeypatch.setattr(
@@ -710,7 +735,7 @@ def test_end_managed_job_uses_bounded_timeouts(mock_service, monkeypatch):
     ids=["http-500", "connection-error", "timeout"],
 )
 def test_end_managed_job_retries_transient_errors(
-        mock_service, monkeypatch, caplog, transient_error
+    mock_service, monkeypatch, caplog, transient_error
 ):
     attempts = 0
     delays = []
@@ -726,7 +751,7 @@ def test_end_managed_job_retries_transient_errors(
     monkeypatch.setattr(bloodhound_enterprise.time, "sleep", delays.append)
 
     with caplog.at_level(
-            logging.DEBUG, logger="openhound.core.clients.bloodhound_enterprise"
+        logging.DEBUG, logger="openhound.core.clients.bloodhound_enterprise"
     ):
         mock_service.client.end_managed_job(
             "collector-job-123", ManagedJobOutcome.SUCCEEDED
@@ -735,16 +760,16 @@ def test_end_managed_job_retries_transient_errors(
     assert attempts == 2
     assert delays == [bloodhound_enterprise.MANAGED_JOB_END_RETRY_DELAY_SECONDS]
     assert [
-               record.levelno
-               for record in caplog.records
-               if record.getMessage().startswith(
+        record.levelno
+        for record in caplog.records
+        if record.getMessage().startswith(
             (
                 "Attempting to end managed collector job",
                 "Managed collector job collector-job-123 end attempt failed",
                 "Managed collector job collector-job-123 ended successfully",
             )
         )
-           ] == [logging.INFO, logging.INFO, logging.INFO, logging.INFO]
+    ] == [logging.INFO, logging.INFO, logging.INFO, logging.INFO]
     assert any(
         record.levelno == logging.DEBUG
         and getattr(record, "endpoint", None)
@@ -754,7 +779,7 @@ def test_end_managed_job_retries_transient_errors(
 
 
 def test_end_managed_job_raises_after_transient_retries_are_exhausted(
-        mock_service, monkeypatch
+    mock_service, monkeypatch
 ):
     attempts = 0
     delays = []
@@ -775,12 +800,12 @@ def test_end_managed_job_raises_after_transient_retries_are_exhausted(
     assert error.value.code == 503
     assert attempts == 4
     assert delays == [bloodhound_enterprise.MANAGED_JOB_END_RETRY_DELAY_SECONDS] * (
-            bloodhound_enterprise.MANAGED_JOB_END_MAX_ATTEMPTS - 1
+        bloodhound_enterprise.MANAGED_JOB_END_MAX_ATTEMPTS - 1
     )
 
 
 def test_end_managed_job_does_not_retry_non_transient_client_error(
-        mock_service, monkeypatch
+    mock_service, monkeypatch
 ):
     attempts = 0
     delays = []
@@ -812,7 +837,7 @@ def test_end_managed_job_does_not_retry_non_transient_client_error(
     ids=["invalid-url", "too-many-redirects"],
 )
 def test_end_managed_job_does_not_retry_non_transient_request_error(
-        mock_service, monkeypatch, request_error
+    mock_service, monkeypatch, request_error
 ):
     attempts = 0
     delays = []
@@ -837,7 +862,7 @@ def test_end_managed_job_does_not_retry_non_transient_request_error(
 def test_jobs_starts_new_job(mock_service, mock_bloodhound_api):
     """Runs _check_jobs and checks if the new job is started when available."""
 
-    job = mock_service.check_jobs()
+    job = mock_service.jobs.check_jobs()
     assert job is not None
     assert job.id == 123
     assert isinstance(job.id, int)
@@ -848,17 +873,17 @@ def test_jobs_no_jobs_available(mock_service, mock_bloodhound_api):
     """Test that _check_jobs returns no jobs available."""
 
     mock_bloodhound_api.app.state.job_started = True
-    assert mock_service.check_jobs() is None
+    assert mock_service.jobs.check_jobs() is None
 
 
 def test_managed_collector_job_check_requests_first_queue_job(
-        mock_service, mock_bloodhound_api
+    mock_managed_service, mock_bloodhound_api
 ):
     mock_bloodhound_api.app.state.collector_job_queue_response = load_json(
         "collector_jobs_available_with_job.json"
     )
 
-    job = mock_service.check_managed_collector_jobs()
+    job = mock_managed_service.jobs.check_managed_collector_jobs()
 
     assert job is not None
     assert job.id == UUID("11111111-1111-1111-1111-111111111111")
@@ -873,7 +898,7 @@ def test_managed_collector_job_check_requests_first_queue_job(
 
 
 def test_collector_job_queue_response_parses_contract_fields(
-        mock_service, mock_bloodhound_api
+    mock_service, mock_bloodhound_api
 ):
     payload = load_json("collector_jobs_available_with_jobs.json")
     mock_bloodhound_api.app.state.collector_job_queue_response = payload
@@ -961,7 +986,7 @@ def test_collector_job_queue_response_requires_nullable_uuid_fields(field):
     "value", ["not-a-uuid", 42, "42"], ids=["malformed", "integer", "numeric-string"]
 )
 def test_managed_queue_clients_reject_invalid_associations(
-        mock_service, mock_bloodhound_api, operation, field, value
+    mock_service, mock_bloodhound_api, operation, field, value
 ):
     state = mock_bloodhound_api.app.state
     payload = load_json("collector_jobs_available_with_job.json")
@@ -972,39 +997,39 @@ def test_managed_queue_clients_reject_invalid_associations(
 
     if operation == "available":
         with pytest.raises(
-                RuntimeError, match="^Invalid managed collector queue response$"
+            RuntimeError, match="^Invalid managed collector queue response$"
         ):
             mock_service.client.available_collector_jobs("openhound-sample")
         assert len(state.collector_job_queue_requests) == 1
     else:
         with pytest.raises(
-                RuntimeError, match="^Invalid managed collector claim response$"
+            RuntimeError, match="^Invalid managed collector claim response$"
         ):
             mock_service.client.claim_managed_job(job["id"])
         assert len(state.collector_job_claim_requests) == 1
 
 
 def test_managed_collector_job_check_returns_no_job_for_empty_queue(
-        mock_service, mock_bloodhound_api
+    mock_managed_service, mock_bloodhound_api
 ):
-    assert mock_service.check_managed_collector_jobs() is None
+    assert mock_managed_service.jobs.check_managed_collector_jobs() is None
     assert len(mock_bloodhound_api.app.state.collector_job_queue_requests) == 1
 
 
 def test_queue_http_error_is_logged_and_re_raised(
-        mock_service, mock_bloodhound_api, caplog
+    mock_managed_service, mock_bloodhound_api, caplog
 ):
     mock_bloodhound_api.app.state.collector_job_queue_error_status = 503
 
     with caplog.at_level(logging.ERROR), pytest.raises(BloodHoundHTTPError):
-        mock_service.check_managed_collector_jobs()
+        mock_managed_service.jobs.check_managed_collector_jobs()
 
     queue_errors = [
         record
         for record in caplog.records
         if record.name == "openhound.core.clients.bloodhound_enterprise"
-           and record.levelno == logging.ERROR
-           and record.getMessage() == "Managed collector job queue request failed."
+        and record.levelno == logging.ERROR
+        and record.getMessage() == "Managed collector job queue request failed."
     ]
     assert len(queue_errors) == 1
 
@@ -1012,23 +1037,24 @@ def test_queue_http_error_is_logged_and_re_raised(
 def test_poll_starts_new_job(mock_service, mock_bloodhound_api, monkeypatch):
     """Similar to test_jobs_starts_new_job but using the poll method"""
     submitted = Future()
-    secret_requests = []
-    monkeypatch.setattr(
-        mock_service.secrets_manager, "get_secret", secret_requests.append
-    )
+
+    def unexpected_secret(*args, **kwargs):
+        pytest.fail("Standard jobs must not retrieve job credentials")
+
+    monkeypatch.setattr(AWSSecretsManager, "get_secret", unexpected_secret)
     submitted_args = []
 
     def submit(*args):
         submitted_args.append(args)
         return submitted
 
-    monkeypatch.setattr(mock_service.executor, "submit", submit)
+    monkeypatch.setattr(mock_service.worker.executor, "submit", submit)
 
     mock_service._poll()
 
-    assert mock_service.job_running == 123
-    assert isinstance(mock_service.job_running, int)
-    assert mock_service.future is submitted
+    assert mock_service.worker.job_running == 123
+    assert isinstance(mock_service.worker.job_running, int)
+    assert mock_service.worker.future is submitted
     assert submitted_args[0][1:] == ("openhound-sample", 123, None, None)
     assert isinstance(submitted_args[0][2], int)
     assert mock_bloodhound_api.app.state.job_started is True
@@ -1036,23 +1062,22 @@ def test_poll_starts_new_job(mock_service, mock_bloodhound_api, monkeypatch):
     assert mock_bloodhound_api.app.state.collector_job_queue_requests == []
     assert mock_bloodhound_api.app.state.collector_job_claim_requests == []
     assert mock_bloodhound_api.app.state.collector_job_end_requests == []
-    assert secret_requests == []
 
 
 def test_job_already_running(mock_service, monkeypatch):
     """Test that a new process is not started if a job is already running."""
 
-    mock_service.job_running = 420
-    mock_service.future = Future()
+    mock_service.worker.job_running = 420
+    mock_service.worker.future = Future()
 
     def fail_submit(*args, **kwargs):
         raise AssertionError("submit should not be called")
 
-    monkeypatch.setattr(mock_service.executor, "submit", fail_submit)
+    monkeypatch.setattr(mock_service.worker.executor, "submit", fail_submit)
 
     mock_service._poll()
 
-    assert mock_service.job_running == 420
+    assert mock_service.worker.job_running == 420
 
 
 def test_poll_handles_completed_job(mock_service, mock_bloodhound_api):
@@ -1060,13 +1085,13 @@ def test_poll_handles_completed_job(mock_service, mock_bloodhound_api):
     mock_bloodhound_api.app.state.job_started = True
     future = Future()
     future.set_result(Result(results={"collect": ["a"]}, job_id=123))
-    mock_service.future = future
-    mock_service.job_running = 123
+    mock_service.worker.future = future
+    mock_service.worker.job_running = 123
 
     mock_service._poll()
 
-    assert mock_service.future is None
-    assert mock_service.job_running is None
+    assert mock_service.worker.future is None
+    assert mock_service.worker.job_running is None
     assert mock_bloodhound_api.app.state.job_ended is True
     assert mock_bloodhound_api.app.state.end_payload == {
         "status": JobStatus.COMPLETE.value,
@@ -1079,13 +1104,13 @@ def test_poll_missing_extension(mock_service, mock_bloodhound_api):
     mock_bloodhound_api.app.state.job_started = True
     future = Future()
     future.set_exception(ExtensionNotFoundError("missing"))
-    mock_service.future = future
-    mock_service.job_running = 123
+    mock_service.worker.future = future
+    mock_service.worker.job_running = 123
 
     mock_service._poll()
 
-    assert mock_service.future is None
-    assert mock_service.job_running is None
+    assert mock_service.worker.future is None
+    assert mock_service.worker.job_running is None
     assert mock_bloodhound_api.app.state.job_ended is True
     assert mock_bloodhound_api.app.state.end_payload == {
         "status": JobStatus.FAILED.value,
@@ -1098,15 +1123,15 @@ def test_poll_recovers_from_broken_process_pool(mock_service, mock_bloodhound_ap
     mock_bloodhound_api.app.state.job_started = True
     future = Future()
     future.set_exception(BrokenProcessPool("worker died"))
-    mock_service.future = future
-    mock_service.job_running = 123
-    original_executor = mock_service.executor
+    mock_service.worker.future = future
+    mock_service.worker.job_running = 123
+    original_executor = mock_service.worker.executor
 
     mock_service._poll()
 
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.executor is not original_executor
+    assert mock_service.worker.future is None
+    assert mock_service.worker.job_running is None
+    assert mock_service.worker.executor is not original_executor
     assert mock_bloodhound_api.app.state.job_ended is True
     assert mock_bloodhound_api.app.state.end_payload == {
         "status": JobStatus.FAILED.value,
@@ -1122,14 +1147,14 @@ def test_start_job_recovers_when_submit_raises_broken_pool(
     def broken_submit(*args, **kwargs):
         raise BrokenProcessPool("worker died before submit")
 
-    monkeypatch.setattr(mock_service.executor, "submit", broken_submit)
-    original_executor = mock_service.executor
+    monkeypatch.setattr(mock_service.worker.executor, "submit", broken_submit)
+    original_executor = mock_service.worker.executor
 
     mock_service._poll()
 
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.executor is not original_executor
+    assert mock_service.worker.future is None
+    assert mock_service.worker.job_running is None
+    assert mock_service.worker.executor is not original_executor
     assert mock_bloodhound_api.app.state.job_started is True
     assert mock_bloodhound_api.app.state.job_ended is True
     assert mock_bloodhound_api.app.state.end_payload == {
@@ -1142,8 +1167,7 @@ def test_checkin_calls_jobs_current_when_job_running(mock_service, monkeypatch):
     """_poll() should call jobs_current via the else-branch check-in when a job is running."""
     # Simulate a job in progress with no completed future — skips the completion handler,
     # reaches the else-branch, and triggers jobs_current as a check-in heartbeat.
-    mock_service.job_running = 123
-    mock_service.future = None  # no completed future to handle
+    mock_service.worker.job_running = 123
     called = []
 
     def fake_jobs_current(self):
@@ -1162,8 +1186,7 @@ def test_checkin_noop_when_no_job_running(mock_service, monkeypatch):
     """_poll() should not call jobs_current via the else-branch check-in when no job is running."""
     # When idle (job_running is None), _poll() takes the if-branch and calls check_jobs()
     # instead of the else-branch check-in. jobs_current should never be touched.
-    assert mock_service.job_running is None
-    mock_service.future = None
+    assert mock_service.worker.job_running is None
     called = []
 
     def fake_jobs_current(self):
@@ -1173,7 +1196,7 @@ def test_checkin_noop_when_no_job_running(mock_service, monkeypatch):
         mock_service.client.__class__, "jobs_current", property(fake_jobs_current)
     )
     # Stub check_jobs so _poll doesn't try to start a job; we only care the else-branch doesn't fire
-    monkeypatch.setattr(mock_service, "check_jobs", lambda: None)
+    monkeypatch.setattr(mock_service.jobs, "check_jobs", lambda: None)
 
     mock_service._poll()
 
@@ -1183,8 +1206,7 @@ def test_checkin_noop_when_no_job_running(mock_service, monkeypatch):
 def test_checkin_swallows_exception(mock_service, monkeypatch):
     """_poll() should swallow exceptions raised by jobs_current in the check-in else-branch."""
     # A transient BHE error during check-in must not crash the service loop.
-    mock_service.job_running = 123
-    mock_service.future = None  # no completed future to handle
+    mock_service.worker.job_running = 123
 
     def raise_error(self):
         raise RuntimeError("BHE unreachable")
@@ -1198,12 +1220,12 @@ def test_checkin_swallows_exception(mock_service, monkeypatch):
 
 
 def test_scheduler_ingest_opengraph(
-        mock_service, mock_bloodhound_api, monkeypatch, tmp_path
+    mock_service, mock_bloodhound_api, monkeypatch, tmp_path
 ):
     """Run the DLT pipeline with the openhound-sample collector + check the amount of ingested nodes + edges"""
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / ".dlt"))
     monkeypatch.setattr(
-        scheduler_service.dataflow,
+        scheduler_worker.dataflow,
         "Path",
         lambda value: tmp_path if value == "/tmp/openhound" else Path(value),
     )
@@ -1229,8 +1251,8 @@ def test_scheduler_ingest_opengraph(
 
     future = Future()
     future.set_result(result)
-    mock_service.job_running = 123
-    mock_service.future = future
+    mock_service.worker.job_running = 123
+    mock_service.worker.future = future
     mock_service._shutdown()
 
     assert mock_bloodhound_api.app.state.job_ended is True
@@ -1249,7 +1271,7 @@ def test_check_management_returns_support_bundle_operation(
 ):
     mock_bloodhound_api.app.state.management_operations = [_support_bundle_operation()]
 
-    operation = mock_service.check_management()
+    operation = mock_service.jobs.check_management()
 
     assert operation is not None
     assert operation.type is ManagementOperationType.SUPPORT_BUNDLE
@@ -1262,7 +1284,7 @@ def test_check_management_ignores_non_queued_operations(
     operation["status"] = ManagementOperationStatus.RUNNING.value
     mock_bloodhound_api.app.state.management_operations = [operation]
 
-    assert mock_service.check_management() is None
+    assert mock_service.jobs.check_management() is None
 
 
 def test_poll_prioritizes_management_over_a_new_job(
@@ -1270,7 +1292,7 @@ def test_poll_prioritizes_management_over_a_new_job(
 ):
     mock_bloodhound_api.app.state.management_operations = [_support_bundle_operation()]
     sent = []
-    monkeypatch.setattr(mock_service, "_send_support_bundle", sent.append)
+    monkeypatch.setattr(mock_service.jobs, "_send_support_bundle", sent.append)
 
     mock_service._poll()
 
@@ -1283,7 +1305,7 @@ def test_poll_starts_job_when_no_management_work(
         mock_service, mock_bloodhound_api, monkeypatch
 ):
     submitted = Future()
-    monkeypatch.setattr(mock_service.executor, "submit", lambda *args: submitted)
+    monkeypatch.setattr(mock_service.worker.executor, "submit", lambda *args: submitted)
 
     mock_service._poll()
 
@@ -1292,16 +1314,18 @@ def test_poll_starts_job_when_no_management_work(
 
 @pytest.mark.parametrize("managed", [False, True])
 def test_poll_still_checks_jobs_when_management_endpoint_fails(
-        managed_service, mock_bloodhound_api, monkeypatch, caplog, managed
+    mock_service, managed_service, mock_bloodhound_api, monkeypatch, caplog, managed
 ):
-    managed_service.managed = managed
+    service = managed_service if managed else mock_service
 
-    def fail_management():
+    def fail_management(client):
         raise BloodHoundHTTPError("management unavailable", 503)
 
-    monkeypatch.setattr(managed_service, "check_management", fail_management)
+    monkeypatch.setattr(
+        type(service.client), "management_available", property(fail_management)
+    )
     with caplog.at_level(logging.ERROR):
-        managed_service._poll()
+        service._poll()
 
     state = mock_bloodhound_api.app.state
     if managed:
@@ -1322,7 +1346,7 @@ def test_poll_does_not_start_a_job_when_management_work_fails(
     def fail(operation):
         raise RuntimeError("upload failed")
 
-    monkeypatch.setattr(mock_service, "_send_support_bundle", fail)
+    monkeypatch.setattr(mock_service.jobs, "_send_support_bundle", fail)
 
     mock_service._poll()
 
@@ -1335,22 +1359,19 @@ def test_send_support_bundle_claims_uploads_completes_and_cleans_up(
 ):
     log = tmp_path / "openhound.log"
     log.write_text("support log")
-    mock_service.log_base_path = tmp_path
+    mock_service.jobs.log_base_path = tmp_path
     created = []
-
-    from openhound.scheduler import service as scheduler_service
-
-    original_create = scheduler_service.create_support_bundle
+    original_create = standard_jobs.create_support_bundle
 
     def capture_bundle(*args):
         bundle = original_create(*args)
         created.append(bundle)
         return bundle
 
-    monkeypatch.setattr(scheduler_service, "create_support_bundle", capture_bundle)
+    monkeypatch.setattr(standard_jobs, "create_support_bundle", capture_bundle)
     operation = ManagementOperation.model_validate(_support_bundle_operation())
 
-    mock_service._send_support_bundle(operation)
+    mock_service.jobs._send_support_bundle(operation)
 
     assert mock_bloodhound_api.app.state.operation_start_payload == {
         "operation_id": operation.id
@@ -1406,12 +1427,12 @@ def test_send_support_bundle_marks_operation_failed_for_each_lifecycle_failure(
         raise RuntimeError(f"{failure_point} failed")
 
     if failure_point == "create_support_bundle":
-        monkeypatch.setattr(scheduler_service, "create_support_bundle", fail)
+        monkeypatch.setattr(standard_jobs, "create_support_bundle", fail)
     else:
         monkeypatch.setattr(mock_service.client, failure_point, fail)
 
     with pytest.raises(RuntimeError, match=f"{failure_point} failed"):
-        mock_service._send_support_bundle(operation)
+        mock_service.jobs._send_support_bundle(operation)
 
     assert mock_bloodhound_api.app.state.operation_end_payload == {
         "operation_id": operation.id,
@@ -1423,11 +1444,11 @@ def test_send_support_bundle_marks_operation_failed_for_each_lifecycle_failure(
 
 
 def test_send_support_bundle_retries_transient_part_upload_failure(
-        mock_service, monkeypatch, tmp_path, caplog
+    mock_service, monkeypatch, tmp_path, caplog
 ):
     log = tmp_path / "openhound.log"
     log.write_text("support log")
-    mock_service.log_base_path = tmp_path
+    mock_service.jobs.log_base_path = tmp_path
     operation = ManagementOperation.model_validate(_support_bundle_operation())
     original_request = mock_service.client.request
     attempts = 0
@@ -1444,7 +1465,7 @@ def test_send_support_bundle_retries_transient_part_upload_failure(
     monkeypatch.setattr(mock_service.client, "request", flaky_request)
     monkeypatch.setattr(bloodhound_enterprise.time, "sleep", delays.append)
 
-    mock_service._send_support_bundle(operation)
+    mock_service.jobs._send_support_bundle(operation)
 
     assert attempts == 3
     assert delays == [2, 2]
@@ -1456,7 +1477,7 @@ def test_send_support_bundle_retries_transient_part_upload_failure(
 
 
 def test_support_bundle_retry_preserves_broad_request_exception_policy(
-        mock_service, monkeypatch
+    mock_service, monkeypatch
 ):
     attempts = 0
     delays = []
@@ -1480,11 +1501,11 @@ def test_support_bundle_retry_preserves_broad_request_exception_policy(
 
 
 def test_send_support_bundle_fails_after_transient_retries_are_exhausted(
-        mock_service, mock_bloodhound_api, monkeypatch, tmp_path, caplog
+    mock_service, mock_bloodhound_api, monkeypatch, tmp_path, caplog
 ):
     log = tmp_path / "openhound.log"
     log.write_text("support log")
-    mock_service.log_base_path = tmp_path
+    mock_service.jobs.log_base_path = tmp_path
     operation = ManagementOperation.model_validate(_support_bundle_operation())
     original_request = mock_service.client.request
     attempts = 0
@@ -1501,7 +1522,7 @@ def test_send_support_bundle_fails_after_transient_retries_are_exhausted(
     monkeypatch.setattr(bloodhound_enterprise.time, "sleep", delays.append)
 
     with pytest.raises(BloodHoundHTTPError):
-        mock_service._send_support_bundle(operation)
+        mock_service.jobs._send_support_bundle(operation)
 
     assert attempts == 4
     assert delays == [2, 2, 2]
@@ -1520,14 +1541,14 @@ def test_collection_logs_include_extension_and_openhound_versions(monkeypatch, c
         metadata=SimpleNamespace(version="1.2.3"),
     )
     monkeypatch.setattr(
-        scheduler_service.CollectorManager,
+        scheduler_worker.CollectorManager,
         "from_entrypoint",
         lambda: SimpleNamespace(collectors=[collector]),
     )
     monkeypatch.setattr(
-        scheduler_service.dataflow, "pipeline", lambda extension: {"collect": []}
+        scheduler_worker.dataflow, "pipeline", lambda extension: {"collect": []}
     )
-    monkeypatch.setattr(scheduler_service.openhound, "__version__", "4.5.6")
+    monkeypatch.setattr(scheduler_worker.openhound, "__version__", "4.5.6")
 
     with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
         _subprocess_collect("example", 42)
@@ -1553,7 +1574,7 @@ def test_collection_logs_include_extension_and_openhound_versions(monkeypatch, c
     [BloodHoundHTTPError("unauthorized", 401), RuntimeError("refresh failed")],
 )
 def test_completed_job_retries_reporting_without_losing_outcome(
-        mock_service, monkeypatch, collection_error, report_error
+    mock_service, monkeypatch, collection_error, report_error
 ):
     future = Future()
     if collection_error is None:
@@ -1562,8 +1583,8 @@ def test_completed_job_retries_reporting_without_losing_outcome(
     else:
         future.set_exception(collection_error)
         expected = JobStatus.FAILED
-    mock_service.future = future
-    mock_service.job_running = 123
+    mock_service.worker.future = future
+    mock_service.worker.job_running = 123
     reports = []
 
     def end_job(status, message):
@@ -1572,18 +1593,18 @@ def test_completed_job_retries_reporting_without_losing_outcome(
             raise report_error
 
     monkeypatch.setattr(mock_service.client, "end_job", end_job)
-    monkeypatch.setattr(mock_service, "check_jobs", lambda: None)
+    monkeypatch.setattr(mock_service.jobs, "check_jobs", lambda: None)
 
     mock_service._poll()
 
-    assert mock_service.future is future
-    assert mock_service.job_running == 123
+    assert mock_service.worker.future is future
+    assert mock_service.worker.job_running == 123
     assert [status for status, _ in reports] == [expected]
 
     mock_service._poll()
 
-    assert mock_service.future is None
-    assert mock_service.job_running is None
+    assert mock_service.worker.future is None
+    assert mock_service.worker.job_running is None
     assert reports == [reports[0], reports[0]]
 
 
@@ -1621,7 +1642,8 @@ def test_managed_refresh_rejects_invalid_id_and_recovers(mock_service, monkeypat
 
 
 @pytest.fixture
-def managed_service(mock_service, mock_bloodhound_api):
+def managed_service(mock_managed_service, mock_bloodhound_api):
+    service = mock_managed_service
     state = mock_bloodhound_api.app.state
     state.collector_job_queue_response = load_json(
         "collector_jobs_available_with_job.json"
@@ -1639,31 +1661,30 @@ def managed_service(mock_service, mock_bloodhound_api):
         claimed_at=claimed_at.isoformat(),
         claim_expires_at=(claimed_at + timedelta(minutes=15)).isoformat(),
     )
-    mock_service.managed = True
-    mock_service.handoffs = []
-    mock_service.secret_requests = []
+    service.handoffs = []
+    service.secret_requests = []
 
     def get_secret_value(*, SecretId):
         state.managed_events.append("retrieve")
-        mock_service.secret_requests.append(SecretId)
+        service.secret_requests.append(SecretId)
         return {"SecretString": json.dumps(COLLECTOR_SECRETS)}
 
-    mock_service.secrets_manager = AWSSecretsManager(
+    service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(get_secret_value=get_secret_value)
     )
 
     def start_handoff(prepared):
         state.managed_events.append("start_handoff")
-        mock_service.handoffs.append(prepared)
+        service.handoffs.append(prepared)
 
-    mock_service.managed_job_runner = start_handoff
-    return mock_service
+    service.jobs.managed_job_runner = start_handoff
+    return service
 
 
 @pytest.mark.parametrize("has_schedule", [False, True], ids=["no-schedule", "schedule"])
 @pytest.mark.parametrize("has_profile", [False, True], ids=["no-profile", "profile"])
 def test_claim_request_is_bodyless_and_parses_data_job(
-        managed_service, mock_bloodhound_api, monkeypatch, has_schedule, has_profile
+    managed_service, mock_bloodhound_api, monkeypatch, has_schedule, has_profile
 ):
     state = mock_bloodhound_api.app.state
     associated_job = load_json("collector_jobs_available_with_jobs.json")["data"][
@@ -1711,7 +1732,7 @@ def test_claim_request_is_bodyless_and_parses_data_job(
 
 
 def test_managed_poll_claims_retrieves_and_hands_off_authoritative_job(
-        managed_service, mock_bloodhound_api, caplog
+    managed_service, mock_bloodhound_api, caplog
 ):
     with caplog.at_level(logging.DEBUG):
         managed_service._poll()
@@ -1732,10 +1753,10 @@ def test_managed_poll_claims_retrieves_and_hands_off_authoritative_job(
             for r in caplog.records
         )
     for forbidden in (
-            "private-secret-reference",
-            "private-credential-value",
-            "test-key",
-            "test-id",
+        "private-secret-reference",
+        "private-credential-value",
+        "test-key",
+        "test-id",
     ):
         assert forbidden not in caplog.text
         assert forbidden not in repr(prepared)
@@ -1743,7 +1764,7 @@ def test_managed_poll_claims_retrieves_and_hands_off_authoritative_job(
 
 
 def test_managed_job_retrieves_full_hierarchy_secret_before_dlt_resolution(
-        managed_service, mock_bloodhound_api, monkeypatch, caplog
+    managed_service, mock_bloodhound_api, monkeypatch, caplog
 ):
     service = managed_service
     bhe_credentials = (service.client.token_id, service.client.token_key)
@@ -1751,7 +1772,7 @@ def test_managed_job_retrieves_full_hierarchy_secret_before_dlt_resolution(
     data_dir = Path(__file__).parent / "test_data"
     params = json.loads((data_dir / "managed_configuration.json").read_text())
     secret_document = (data_dir / "managed_secrets.json").read_text()
-    service.collector_name = "example"
+    service.worker.collector_name = "example"
     state.collector_job_queue_response["data"]["jobs"][0]["job_key"] = "example"
     state.collector_job_claim_response.update(job_key="example", params=params)
     requests_seen = []
@@ -1760,10 +1781,10 @@ def test_managed_job_retrieves_full_hierarchy_secret_before_dlt_resolution(
         requests_seen.append(SecretId)
         return {"SecretString": secret_document}
 
-    service.secrets_manager = AWSSecretsManager(
+    service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(get_secret_value=get_secret_value)
     )
-    service.managed_job_runner = service._run_prepared_managed_job
+    service.jobs.managed_job_runner = service.jobs._run_prepared_managed_job
     collector = SimpleNamespace(
         name="example",
         dlt_source=SimpleNamespace(),
@@ -1771,7 +1792,7 @@ def test_managed_job_retrieves_full_hierarchy_secret_before_dlt_resolution(
         metadata=None,
     )
     monkeypatch.setattr(
-        scheduler_service.CollectorManager,
+        scheduler_worker.CollectorManager,
         "from_entrypoint",
         lambda: SimpleNamespace(collectors=[collector]),
     )
@@ -1789,17 +1810,17 @@ def test_managed_job_retrieves_full_hierarchy_secret_before_dlt_resolution(
         )
         return {"collect": []}
 
-    monkeypatch.setattr(scheduler_service.dataflow, "pipeline", collect)
+    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", collect)
 
     def submit(function, *args):
         future = Future()
         future.set_result(function(*args))
         return future
 
-    monkeypatch.setattr(service.executor, "submit", submit)
+    monkeypatch.setattr(service.worker.executor, "submit", submit)
     with caplog.at_level(logging.DEBUG):
         service._poll()
-        service._handle_completed_job(service.future)
+        service.jobs._handle_completed_job(state.collector_job_claim_response["id"])
 
     assert requests_seen == ["private-secret-reference"]
     assert resolved == {
@@ -1819,7 +1840,7 @@ AWS_SECRET_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 @pytest.fixture
 def aws_managed_service(managed_service, mock_bloodhound_api):
     state = mock_bloodhound_api.app.state
-    managed_service.collector_name = "aws"
+    managed_service.worker.collector_name = "aws"
     state.collector_job_queue_response["data"]["jobs"][0].update(
         job_key="aws", external_secret_key_id="stale-discovery-key"
     )
@@ -1828,12 +1849,14 @@ def aws_managed_service(managed_service, mock_bloodhound_api):
         external_secret_key_id=AWS_ACCESS_KEY,
         params={"custom": {"option": "job-value"}},
     )
-    managed_service.secrets_manager = AWSSecretsManager(
+    managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(
             get_secret_value=lambda **kwargs: {"SecretString": AWS_SECRET_KEY}
         )
     )
-    managed_service.managed_job_runner = managed_service._run_prepared_managed_job
+    managed_service.jobs.managed_job_runner = (
+        managed_service.jobs._run_prepared_managed_job
+    )
     return managed_service
 
 
@@ -1844,13 +1867,13 @@ def aws_managed_service(managed_service, mock_bloodhound_api):
     "binary_secret", [False, True], ids=["secret-string", "bhe-utf8-binary"]
 )
 def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
-        aws_managed_service,
-        mock_bloodhound_api,
-        failed,
-        binary_secret,
-        monkeypatch,
-        tmp_path,
-        caplog,
+    aws_managed_service,
+    mock_bloodhound_api,
+    failed,
+    binary_secret,
+    monkeypatch,
+    tmp_path,
+    caplog,
 ):
     monkeypatch.setenv("AWS_CREDENTIAL_EXPIRATION", "2000-01-01T00:00:00Z")
     scheduler = aws_managed_service
@@ -1862,9 +1885,9 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
         aws_secret_access_key="scheduler-secret",
         region_name="us-east-1",
     ).client("secretsmanager")
-    scheduler.secrets_manager = AWSSecretsManager(client)
+    scheduler.jobs.secrets_manager = AWSSecretsManager(client)
     handoffs = []
-    runner = scheduler.managed_job_runner
+    runner = scheduler.jobs.managed_job_runner
 
     def handoff(prepared):
         handoffs.append(prepared)
@@ -1874,7 +1897,7 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
         assert prepared.environment["AWS_SECRET_ACCESS_KEY"] == AWS_SECRET_KEY
         runner(prepared)
 
-    scheduler.managed_job_runner = handoff
+    scheduler.jobs.managed_job_runner = handoff
 
     def load_collectors():
         assert state.collector_job_start_requests == [
@@ -1899,7 +1922,7 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
         )
 
     monkeypatch.setattr(
-        scheduler_service.CollectorManager, "from_entrypoint", load_collectors
+        scheduler_worker.CollectorManager, "from_entrypoint", load_collectors
     )
 
     def collect(extension, output_path):
@@ -1911,7 +1934,7 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
         (output_path / "graph.json").write_text(Graph(graph={}).model_dump_json())
         return {"collect": ["account"], "convert": ["graph"]}
 
-    monkeypatch.setattr(scheduler_service.dataflow, "pipeline", collect)
+    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", collect)
 
     def submit(function, *args):
         future = Future()
@@ -1921,7 +1944,7 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
             future.set_exception(error)
         return future
 
-    monkeypatch.setattr(scheduler.executor, "submit", submit)
+    monkeypatch.setattr(scheduler.worker.executor, "submit", submit)
     environment = dict(os.environ)
     with Stubber(client) as stubber, caplog.at_level(logging.DEBUG):
         stubber.add_response(
@@ -1935,12 +1958,12 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
         )
         scheduler._poll()
         if not failed:
-            result = scheduler.future.result()
+            result = scheduler.worker.future.result()
             assert AWS_SECRET_KEY not in repr(result)
             assert all(
                 AWS_SECRET_KEY not in path.read_text() for path in result.data_files
             )
-        scheduler._handle_completed_job(scheduler.future)
+        scheduler.jobs._handle_completed_job(state.collector_job_claim_response["id"])
         stubber.assert_no_pending_responses()
     assert len(handoffs) == 1
     assert dict(os.environ) == environment
@@ -1967,7 +1990,7 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
     ],
 )
 def test_invalid_aws_metadata_fails_before_start_without_runtime_fallback(
-        aws_managed_service, mock_bloodhound_api, field, value, monkeypatch, caplog
+    aws_managed_service, mock_bloodhound_api, field, value, monkeypatch, caplog
 ):
     monkeypatch.setenv("AWS_PROFILE", "local-profile")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "scheduler-key")
@@ -1975,13 +1998,15 @@ def test_invalid_aws_metadata_fails_before_start_without_runtime_fallback(
     state = mock_bloodhound_api.app.state
     state.collector_job_claim_response[field] = value
     requests_seen = []
-    get_secret = aws_managed_service.secrets_manager.get_secret
+    get_secret = aws_managed_service.jobs.secrets_manager.get_secret
 
     def retrieve(reference):
         requests_seen.append(reference)
         return get_secret(reference)
 
-    monkeypatch.setattr(aws_managed_service.secrets_manager, "get_secret", retrieve)
+    monkeypatch.setattr(
+        aws_managed_service.jobs.secrets_manager, "get_secret", retrieve
+    )
     with caplog.at_level(logging.DEBUG):
         aws_managed_service._poll()
     # A null key ID permits a nested document, whose shape requires retrieval.
@@ -1989,7 +2014,7 @@ def test_invalid_aws_metadata_fails_before_start_without_runtime_fallback(
         ["private-secret-reference"] if field == "external_secret_key_id" else []
     )
     assert state.collector_job_start_requests == []
-    assert aws_managed_service.executor.submitted == []
+    assert aws_managed_service.worker.executor.submitted == []
     assert state.collector_job_end_requests[0]["body"]["outcome"] == "failed"
     assert AWS_SECRET_KEY not in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
@@ -2005,16 +2030,16 @@ def test_invalid_aws_metadata_fails_before_start_without_runtime_fallback(
     ],
 )
 def test_invalid_raw_aws_payloads_are_not_trimmed_wrapped_or_treated_as_documents(
-        aws_managed_service, mock_bloodhound_api, response, caplog
+    aws_managed_service, mock_bloodhound_api, response, caplog
 ):
-    aws_managed_service.secrets_manager = AWSSecretsManager(
+    aws_managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(get_secret_value=lambda **kwargs: response)
     )
     with caplog.at_level(logging.DEBUG):
         aws_managed_service._poll()
     state = mock_bloodhound_api.app.state
     assert state.collector_job_start_requests == []
-    assert aws_managed_service.executor.submitted == []
+    assert aws_managed_service.worker.executor.submitted == []
     assert state.collector_job_end_requests[0]["body"]["outcome"] == "failed"
     assert AWS_SECRET_KEY not in repr(state.collector_job_end_requests)
     assert AWS_SECRET_KEY not in caplog.text
@@ -2031,18 +2056,18 @@ def test_invalid_raw_aws_payloads_are_not_trimmed_wrapped_or_treated_as_document
     ],
 )
 def test_raw_credential_jobs_forward_opaque_extension_settings(
-        aws_managed_service, mock_bloodhound_api, options, monkeypatch
+    aws_managed_service, mock_bloodhound_api, options, monkeypatch
 ):
     state = mock_bloodhound_api.app.state
     state.collector_job_claim_response["params"] = {"custom": options}
     monkeypatch.setattr(
-        aws_managed_service.secrets_manager,
+        aws_managed_service.jobs.secrets_manager,
         "get_secret",
         lambda _: AWS_SECRET_KEY,
     )
     aws_managed_service._poll()
     assert len(state.collector_job_start_requests) == 1
-    submitted = aws_managed_service.executor.submitted[0][0]
+    submitted = aws_managed_service.worker.executor.submitted[0][0]
     assert submitted[3] == state.collector_job_claim_response["params"]
     assert submitted[3]["custom"] == options
     assert submitted[4] == {}
@@ -2052,20 +2077,20 @@ def test_raw_credential_jobs_forward_opaque_extension_settings(
 
 
 def test_missing_new_bhe_job_field_rejects_claim_before_start(
-        aws_managed_service, mock_bloodhound_api
+    aws_managed_service, mock_bloodhound_api
 ):
     state = mock_bloodhound_api.app.state
     del state.collector_job_claim_response["external_secret_key_id"]
     with pytest.raises(ManagedJobProcessingError):
-        aws_managed_service._poll()
+        aws_managed_service.jobs._poll_managed_jobs()
     assert state.collector_job_start_requests == []
-    assert aws_managed_service.executor.submitted == []
+    assert aws_managed_service.worker.executor.submitted == []
 
 
 def test_raw_aws_key_secret_not_reinterpreted_for_other_collectors(
-        managed_service, mock_bloodhound_api
+    managed_service, mock_bloodhound_api
 ):
-    managed_service.secrets_manager = AWSSecretsManager(
+    managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(
             get_secret_value=lambda **kwargs: {"SecretString": AWS_SECRET_KEY}
         )
@@ -2073,13 +2098,13 @@ def test_raw_aws_key_secret_not_reinterpreted_for_other_collectors(
     managed_service._poll()
     assert managed_service.handoffs == []
     assert (
-            mock_bloodhound_api.app.state.collector_job_end_requests[0]["body"]["outcome"]
-            == "failed"
+        mock_bloodhound_api.app.state.collector_job_end_requests[0]["body"]["outcome"]
+        == "failed"
     )
 
 
 def test_aws_missing_secret_reports_sanitized_failure_before_start(
-        aws_managed_service, mock_bloodhound_api, caplog
+    aws_managed_service, mock_bloodhound_api, caplog
 ):
     def missing_secret(**kwargs):
         raise ClientError(
@@ -2092,14 +2117,14 @@ def test_aws_missing_secret_reports_sanitized_failure_before_start(
             "GetSecretValue",
         )
 
-    aws_managed_service.secrets_manager = AWSSecretsManager(
+    aws_managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(get_secret_value=missing_secret)
     )
     with caplog.at_level(logging.DEBUG):
         aws_managed_service._poll()
     state = mock_bloodhound_api.app.state
     assert state.collector_job_start_requests == []
-    assert aws_managed_service.executor.submitted == []
+    assert aws_managed_service.worker.executor.submitted == []
     assert state.collector_job_end_requests[0]["body"] == {
         "outcome": "failed",
         "failure_message": "Credential secret not found",
@@ -2109,7 +2134,7 @@ def test_aws_missing_secret_reports_sanitized_failure_before_start(
 
 @pytest.mark.parametrize("error_type", [RuntimeError, SecretPermissionError])
 def test_aws_preparation_does_not_expose_secret_reader_payloads(
-        aws_managed_service, mock_bloodhound_api, monkeypatch, caplog, error_type
+    aws_managed_service, mock_bloodhound_api, monkeypatch, caplog, error_type
 ):
     def fail_reader(reference):
         error = error_type(f"AccessDenied for {AWS_ACCESS_KEY}: {AWS_SECRET_KEY}")
@@ -2119,12 +2144,14 @@ def test_aws_preparation_does_not_expose_secret_reader_payloads(
             )
         raise error
 
-    monkeypatch.setattr(aws_managed_service.secrets_manager, "get_secret", fail_reader)
+    monkeypatch.setattr(
+        aws_managed_service.jobs.secrets_manager, "get_secret", fail_reader
+    )
     with caplog.at_level(logging.DEBUG):
         aws_managed_service._poll()
     state = mock_bloodhound_api.app.state
     assert state.collector_job_start_requests == []
-    assert aws_managed_service.executor.submitted == []
+    assert aws_managed_service.worker.executor.submitted == []
     assert state.collector_job_end_requests[0]["body"] == {
         "outcome": "failed",
         "failure_message": (
@@ -2148,22 +2175,22 @@ def test_aws_preparation_does_not_expose_secret_reader_payloads(
         ("region", "AWS_DEFAULT_REGION", "AWS credentials unavailable"),
         ("credentials", "NoCredentialsError", "AWS credentials unavailable"),
         (
-                "refresh",
-                "refreshed credentials are still expired",
-                "AWS credentials unavailable",
+            "refresh",
+            "refreshed credentials are still expired",
+            "AWS credentials unavailable",
         ),
         (
-                "ExpiredTokenException",
-                "ExpiredTokenException",
-                "AWS credentials unavailable",
+            "ExpiredTokenException",
+            "ExpiredTokenException",
+            "AWS credentials unavailable",
         ),
         ("AccessDeniedException", "secret permissions", "AWS secret access denied"),
         ("kms", "kms:Decrypt", "AWS secret access denied"),
         ("DecryptionFailure", "KMS key permissions", "AWS secret retrieval failed"),
         (
-                "ResourceNotFoundException",
-                "secret identifier",
-                "Credential secret not found",
+            "ResourceNotFoundException",
+            "secret identifier",
+            "Credential secret not found",
         ),
         ("sts", "role trust conditions", "AWS credentials unavailable"),
         ("timeout", "ReadTimeoutError", "AWS secret retrieval failed"),
@@ -2175,15 +2202,15 @@ def test_aws_preparation_does_not_expose_secret_reader_payloads(
     ],
 )
 def test_aws_preparation_keeps_safe_runtime_diagnostics(
-        aws_managed_service,
-        mock_bloodhound_api,
-        monkeypatch,
-        caplog,
-        level,
-        raw_key,
-        failure,
-        expected,
-        summary,
+    aws_managed_service,
+    mock_bloodhound_api,
+    monkeypatch,
+    caplog,
+    level,
+    raw_key,
+    failure,
+    expected,
+    summary,
 ):
     from botocore.exceptions import (
         CredentialRetrievalError,
@@ -2243,7 +2270,7 @@ def test_aws_preparation_keeps_safe_runtime_diagnostics(
 
     # Cover both SDK construction (including workload STS) and retrieval failures.
     monkeypatch.setattr("openhound.core.clients.aws_secrets_manager.boto3.client", fail)
-    aws_managed_service.secrets_manager = AWSSecretsManager(
+    aws_managed_service.jobs.secrets_manager = AWSSecretsManager(
         None
         if failure in ("region", "sts")
         else SimpleNamespace(
@@ -2290,7 +2317,7 @@ def test_aws_preparation_keeps_safe_runtime_diagnostics(
         "failure_message": summary,
     }
     assert state.collector_job_start_requests == []
-    assert aws_managed_service.executor.submitted == []
+    assert aws_managed_service.worker.executor.submitted == []
     for forbidden in (AWS_ACCESS_KEY, AWS_SECRET_KEY, "private-runtime-session-token"):
         assert forbidden not in caplog.text
         assert all(forbidden not in repr(r.__dict__) for r in caplog.records)
@@ -2320,13 +2347,13 @@ def test_workers_keep_generic_document_validation(collector_name):
     ],
 )
 def test_raw_credential_jobs_preserve_custom_configuration_layouts(
-        aws_managed_service, mock_bloodhound_api, params
+    aws_managed_service, mock_bloodhound_api, params
 ):
     state = mock_bloodhound_api.app.state
     state.collector_job_claim_response["params"] = params
     aws_managed_service._poll()
     assert len(state.collector_job_start_requests) == 1
-    submitted = aws_managed_service.executor.submitted[0][0]
+    submitted = aws_managed_service.worker.executor.submitted[0][0]
     assert submitted[3] == params
     assert state.collector_job_end_requests == []
 
@@ -2336,15 +2363,15 @@ def test_raw_credential_jobs_preserve_custom_configuration_layouts(
     "secret", ["short", "%" * 41, '"quoted-key"', '["key"]', " key\n"]
 )
 def test_nonstandard_raw_keys_reach_handoff_unchanged(
-        aws_managed_service, mock_bloodhound_api, key, secret
+    aws_managed_service, mock_bloodhound_api, key, secret
 ):
     state = mock_bloodhound_api.app.state
     state.collector_job_claim_response["external_secret_key_id"] = key
-    aws_managed_service.secrets_manager = AWSSecretsManager(
+    aws_managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(get_secret_value=lambda **kwargs: {"SecretString": secret})
     )
     aws_managed_service._poll()
-    submitted = aws_managed_service.executor.submitted[0][0]
+    submitted = aws_managed_service.worker.executor.submitted[0][0]
     assert submitted[4] == {}
     assert submitted[6]["AWS_ACCESS_KEY_ID"] == key
     assert submitted[6]["AWS_SECRET_ACCESS_KEY"] == secret
@@ -2353,7 +2380,7 @@ def test_nonstandard_raw_keys_reach_handoff_unchanged(
 
 @pytest.mark.parametrize("reference", [" reference with spaces", "reference\nother"])
 def test_aws_secret_reference_is_passed_to_reader_unchanged(
-        aws_managed_service, mock_bloodhound_api, monkeypatch, reference
+    aws_managed_service, mock_bloodhound_api, monkeypatch, reference
 ):
     state = mock_bloodhound_api.app.state
     state.collector_job_claim_response["secret_key_id"] = reference
@@ -2363,7 +2390,9 @@ def test_aws_secret_reference_is_passed_to_reader_unchanged(
         seen.append(value)
         return AWS_SECRET_KEY
 
-    monkeypatch.setattr(aws_managed_service.secrets_manager, "get_secret", retrieve)
+    monkeypatch.setattr(
+        aws_managed_service.jobs.secrets_manager, "get_secret", retrieve
+    )
     aws_managed_service._poll()
     assert seen == [reference]
     assert len(state.collector_job_start_requests) == 1
@@ -2373,7 +2402,7 @@ def test_aws_secret_reference_is_passed_to_reader_unchanged(
     "document", [{}, {"custom": {"nested": [None, {}, [], False, 0, ""]}}]
 )
 def test_nested_credential_values_reach_runner_unchanged(managed_service, document):
-    managed_service.secrets_manager = AWSSecretsManager(
+    managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(
             get_secret_value=lambda **kwargs: {"SecretString": json.dumps(document)}
         )
@@ -2386,7 +2415,7 @@ def test_nested_credential_values_reach_runner_unchanged(managed_service, docume
     "association_index", [0, 1], ids=["null-associations", "uuid-associations"]
 )
 def test_managed_poll_starts_claimed_job_and_tracks_worker(
-        managed_service, mock_bloodhound_api, monkeypatch, association_index
+    managed_service, mock_bloodhound_api, monkeypatch, association_index
 ):
     service = managed_service
     state = mock_bloodhound_api.app.state
@@ -2398,7 +2427,7 @@ def test_managed_poll_starts_claimed_job_and_tracks_worker(
             field
         ]
         state.collector_job_claim_response[field] = associated_job[field]
-    service.managed_job_runner = service._run_prepared_managed_job
+    service.jobs.managed_job_runner = service.jobs._run_prepared_managed_job
     future = Future()
     submitted = []
 
@@ -2409,7 +2438,7 @@ def test_managed_poll_starts_claimed_job_and_tracks_worker(
         submitted.append(args)
         return future
 
-    monkeypatch.setattr(service.executor, "submit", submit)
+    monkeypatch.setattr(service.worker.executor, "submit", submit)
 
     service._poll()
 
@@ -2417,7 +2446,7 @@ def test_managed_poll_starts_claimed_job_and_tracks_worker(
     assert state.managed_events == ["claim", "retrieve"]
     assert submitted == [
         (
-            scheduler_service._subprocess_collect,
+            _subprocess_collect,
             "openhound-sample",
             job_id,
             CLAIMED_PARAMS,
@@ -2425,10 +2454,10 @@ def test_managed_poll_starts_claimed_job_and_tracks_worker(
             True,
         )
     ]
-    assert service.job_running == service.managed_job_id == job_id
-    assert service.future is future
+    assert service.worker.job_running == job_id
+    assert service.worker.future is future
 
-    service.next_heartbeat_at = 0
+    service.jobs.next_heartbeat_at = 0
     service._poll()
     assert len(state.collector_job_claim_requests) == 1
     assert len(state.collector_job_queue_requests) == 1
@@ -2442,7 +2471,77 @@ def test_managed_poll_starts_claimed_job_and_tracks_worker(
     assert state.collector_job_end_requests == [
         {"job_id": job_id, "body": {"outcome": "succeeded"}}
     ]
-    assert service.job_running is service.future is None
+    assert service.worker.job_running is service.worker.future is None
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["standard", "managed"])
+def test_scheduler_modes_run_the_same_collection_worker(
+    make_service, managed_service, mock_bloodhound_api, monkeypatch, managed
+):
+    status = SchedulerStatus() if managed else None
+    service = make_service(managed=managed, status=status)
+    state = mock_bloodhound_api.app.state
+    if status is not None:
+        service.jobs.secrets_manager = managed_service.jobs.secrets_manager
+        status.start()
+
+    collector = SimpleNamespace(
+        name="openhound-sample", package_version="test", metadata=None
+    )
+    monkeypatch.setattr(
+        scheduler_worker.CollectorManager,
+        "from_entrypoint",
+        lambda: SimpleNamespace(collectors=[collector]),
+    )
+
+    def pipeline(extension, output_path=None, *, on_phase=None):
+        assert extension is collector
+        assert (on_phase is not None) is managed
+        if on_phase is not None:
+            on_phase("collecting")
+        graph = Graph(graph={}).model_dump_json()
+        if output_path is None:
+            service.client.ingest(graph)
+        else:
+            (output_path / "graph.json").write_text(graph)
+        return {"collect": [], "convert": []}
+
+    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", pipeline)
+
+    service._poll()
+    ((args, kwargs, future),) = service.worker.executor.submitted
+    target, *worker_args = args
+    assert target is _subprocess_collect
+    assert service.worker.future is future
+    monkeypatch.setattr(scheduler_worker.signal, "signal", lambda *args: None)
+    result = target(*worker_args, **kwargs)
+    assert state.managed_ingest_requests == []
+    future.set_result(result)
+    if status is not None:
+        assert status.snapshot()["jobs"][result.job_id]["state"] == "awaiting_upload"
+        service.jobs.next_heartbeat_at = 0
+    service._shutdown()
+
+    assert service.worker.job_running is service.worker.future is None
+    assert state.collector_job_heartbeat_requests == []
+    if status is not None:
+        job_id = state.collector_job_claim_response["id"]
+        assert result.job_id == job_id
+        assert result.output_path is not None
+        assert not result.output_path.exists()
+        assert state.managed_ingest_requests == [job_id]
+        assert state.collector_job_end_requests == [
+            {"job_id": job_id, "body": {"outcome": "succeeded"}}
+        ]
+        assert state.ingest_requests == 0
+        assert not state.job_ended
+        assert status.snapshot()["jobs"] == {}
+    else:
+        assert result.job_id == 123
+        assert result.output_path is None
+        assert state.ingest_requests == 1
+        assert state.job_ended
+        assert state.collector_job_end_requests == []
 
 
 @pytest.mark.parametrize(
@@ -2458,20 +2557,22 @@ def test_managed_poll_starts_claimed_job_and_tracks_worker(
     ids=["timeout", "connection-error", "http-503"],
 )
 def test_managed_start_failure_retries_prepared_job_before_discovery(
-        stateful_managed_service, mock_bloodhound_api, monkeypatch, caplog, committed, error
+    stateful_managed_service, mock_bloodhound_api, monkeypatch, caplog, committed, error
 ):
     service = stateful_managed_service
+    jobs = service.jobs
+    worker = service.worker
     state = mock_bloodhound_api.app.state
     state.collector_job_lost_claim_responses = 0
-    service.managed_job_runner = service._run_prepared_managed_job
+    jobs.managed_job_runner = jobs._run_prepared_managed_job
     job_id = state.collector_job_claim_response["id"]
     original = service.client.request
     starts = []
 
     def flaky_request(**kwargs):
         if kwargs["path"].endswith("/start"):
-            assert service._pending_managed_claim == job_id
-            assert service._pending_managed_start is not None
+            assert jobs._pending_managed_claim == job_id
+            assert jobs._pending_managed_start is not None
             starts.append(kwargs["path"])
             if len(starts) <= 3:
                 if committed:
@@ -2484,20 +2585,16 @@ def test_managed_start_failure_retries_prepared_job_before_discovery(
     with caplog.at_level(logging.DEBUG):
         for _ in range(3):
             with pytest.raises(ManagedJobProcessingError) as raised:
-                service._poll()
+                jobs._poll_managed_jobs()
             assert "raw-provider-secret" not in "".join(
                 traceback.format_exception(raised.value)
             )
-            assert service._pending_managed_claim == job_id
-            assert service._pending_managed_start is not None
-            assert str(service._pending_managed_start.job.id) == job_id
-            assert "private-credential-value" not in repr(
-                service._pending_managed_start
-            )
-            assert (
-                    service.future is service.job_running is service.managed_job_id is None
-            )
-            assert service.executor.submitted == []
+            assert jobs._pending_managed_claim == job_id
+            assert jobs._pending_managed_start is not None
+            assert str(jobs._pending_managed_start.job.id) == job_id
+            assert "private-credential-value" not in repr(jobs._pending_managed_start)
+            assert worker.future is worker.job_running is None
+            assert worker.executor.submitted == []
             assert state.collector_job_end_requests == []
             assert state.collector_job_claim_response["status"] == (
                 "running" if committed else "claimed"
@@ -2511,10 +2608,10 @@ def test_managed_start_failure_retries_prepared_job_before_discovery(
     assert len(state.collector_job_queue_requests) == 1
     assert state.management_available_requests == 0
     assert service.secret_requests == ["private-secret-reference"]
-    assert service._pending_managed_claim is service._pending_managed_start is None
-    assert service.job_running == service.managed_job_id == job_id
+    assert jobs._pending_managed_claim is jobs._pending_managed_start is None
+    assert worker.job_running == job_id
     assert state.collector_job_claim_response["status"] == "running"
-    (submission,) = service.executor.submitted
+    (submission,) = worker.executor.submitted
     args, _, future = submission
     assert args[1:] == (
         "openhound-sample",
@@ -2523,14 +2620,14 @@ def test_managed_start_failure_retries_prepared_job_before_discovery(
         COLLECTOR_SECRETS,
         True,
     )
-    assert service.future is future
+    assert worker.future is future
     for forbidden in ("raw-provider-secret", "private-credential-value"):
         assert forbidden not in caplog.text
         assert all(forbidden not in repr(record.__dict__) for record in caplog.records)
 
     service._poll()
     assert len(starts) == 4
-    assert len(service.executor.submitted) == 1
+    assert len(worker.executor.submitted) == 1
 
     state.collector_job_queue_response = load_json(
         "collector_jobs_available_empty.json"
@@ -2540,22 +2637,23 @@ def test_managed_start_failure_retries_prepared_job_before_discovery(
     assert state.collector_job_end_requests == [
         {"job_id": job_id, "body": {"outcome": "succeeded"}}
     ]
-    assert service.job_running is service.future is None
+    assert worker.job_running is worker.future is None
 
 
 @pytest.mark.parametrize("status", [404, 409])
 @pytest.mark.parametrize("lost_response_first", [False, True])
 def test_managed_start_rejection_clears_preparation_and_allows_next_job(
-        stateful_managed_service,
-        mock_bloodhound_api,
-        monkeypatch,
-        status,
-        lost_response_first,
+    stateful_managed_service,
+    mock_bloodhound_api,
+    monkeypatch,
+    status,
+    lost_response_first,
 ):
     service = stateful_managed_service
+    jobs = service.jobs
     state = mock_bloodhound_api.app.state
     state.collector_job_lost_claim_responses = 0
-    service.managed_job_runner = service._run_prepared_managed_job
+    jobs.managed_job_runner = jobs._run_prepared_managed_job
     original = service.client.start_collector_job
 
     def lost_response(job_id):
@@ -2565,17 +2663,17 @@ def test_managed_start_rejection_clears_preparation_and_allows_next_job(
     if lost_response_first:
         monkeypatch.setattr(service.client, "start_collector_job", lost_response)
         with pytest.raises(ManagedJobProcessingError):
-            service._poll()
-        assert service._pending_managed_start is not None
+            jobs._poll_managed_jobs()
+        assert jobs._pending_managed_start is not None
 
     monkeypatch.setattr(service.client, "start_collector_job", original)
     state.collector_job_start_statuses = [status]
     with pytest.raises(ManagedJobProcessingError):
-        service._poll()
+        jobs._poll_managed_jobs()
 
-    assert service._pending_managed_claim is service._pending_managed_start is None
-    assert service.future is service.job_running is service.managed_job_id is None
-    assert service.executor.submitted == []
+    assert jobs._pending_managed_claim is jobs._pending_managed_start is None
+    assert service.worker.future is service.worker.job_running is None
+    assert service.worker.executor.submitted == []
     assert len(state.collector_job_queue_requests) == 1
     assert len(state.collector_job_claim_requests) == 1
     assert state.collector_job_end_requests == []
@@ -2587,17 +2685,18 @@ def test_managed_start_rejection_clears_preparation_and_allows_next_job(
     state.collector_job_active_id = None
     service._poll()
     assert len(state.collector_job_queue_requests) == 2
-    assert service.job_running == job_b["id"]
-    assert len(service.executor.submitted) == 1
+    assert service.worker.job_running == job_b["id"]
+    assert len(service.worker.executor.submitted) == 1
 
 
 def test_managed_expired_claim_start_rejection_clears_preparation(
-        stateful_managed_service, mock_bloodhound_api, monkeypatch
+    stateful_managed_service, mock_bloodhound_api, monkeypatch
 ):
     service = stateful_managed_service
+    jobs = service.jobs
     state = mock_bloodhound_api.app.state
     state.collector_job_lost_claim_responses = 0
-    service.managed_job_runner = service._run_prepared_managed_job
+    jobs.managed_job_runner = jobs._run_prepared_managed_job
     original = service.client.start_collector_job
 
     def unavailable(job_id):
@@ -2605,17 +2704,17 @@ def test_managed_expired_claim_start_rejection_clears_preparation(
 
     monkeypatch.setattr(service.client, "start_collector_job", unavailable)
     with pytest.raises(ManagedJobProcessingError):
-        service._poll()
-    assert service._pending_managed_start is not None
+        jobs._poll_managed_jobs()
+    assert jobs._pending_managed_start is not None
 
     state.collector_job_claim_response["claim_expires_at"] = (
-            datetime.now(UTC) - timedelta(seconds=1)
+        datetime.now(UTC) - timedelta(seconds=1)
     ).isoformat()
     monkeypatch.setattr(service.client, "start_collector_job", original)
     with pytest.raises(ManagedJobProcessingError):
-        service._poll()
-    assert service._pending_managed_claim is service._pending_managed_start is None
-    assert service.executor.submitted == []
+        jobs._poll_managed_jobs()
+    assert jobs._pending_managed_claim is jobs._pending_managed_start is None
+    assert service.worker.executor.submitted == []
     assert state.collector_job_end_requests == []
 
 
@@ -2632,7 +2731,7 @@ def test_managed_expired_claim_start_rejection_clears_preparation(
     ],
 )
 def test_invalid_managed_credentials_end_failed_without_start(
-        managed_service, mock_bloodhound_api, document, caplog
+    managed_service, mock_bloodhound_api, document, caplog
 ):
     state = mock_bloodhound_api.app.state
 
@@ -2640,7 +2739,7 @@ def test_invalid_managed_credentials_end_failed_without_start(
         state.managed_events.append("retrieve")
         return {"SecretString": document}
 
-    managed_service.secrets_manager = AWSSecretsManager(
+    managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(get_secret_value=retrieve)
     )
     with caplog.at_level(logging.DEBUG):
@@ -2665,7 +2764,7 @@ def test_invalid_managed_credentials_end_failed_without_start(
 
 @pytest.mark.parametrize("reference", [None, "  "])
 def test_missing_managed_secret_reference_fails_without_local_fallback(
-        managed_service, mock_bloodhound_api, monkeypatch, reference
+    managed_service, mock_bloodhound_api, monkeypatch, reference
 ):
     monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__CREDENTIALS", "local-credentials")
     state = mock_bloodhound_api.app.state
@@ -2675,8 +2774,8 @@ def test_missing_managed_secret_reference_fails_without_local_fallback(
     assert state.managed_events == ["claim", "end"]
     assert managed_service.secret_requests == managed_service.handoffs == []
     assert (
-            state.collector_job_end_requests[0]["body"]["failure_message"]
-            == "Credential document is invalid"
+        state.collector_job_end_requests[0]["body"]["failure_message"]
+        == "Credential document is invalid"
     )
 
 
@@ -2684,38 +2783,38 @@ def test_missing_managed_secret_reference_fails_without_local_fallback(
     "error,summary",
     [
         (
-                ClientError(
-                    {
-                        "Error": {
-                            "Code": "AccessDeniedException",
-                            "Message": "The workload role cannot read openhound/job",
-                        }
-                    },
-                    "GetSecretValue",
-                ),
-                "AWS secret access denied",
+            ClientError(
+                {
+                    "Error": {
+                        "Code": "AccessDeniedException",
+                        "Message": "The workload role cannot read openhound/job",
+                    }
+                },
+                "GetSecretValue",
+            ),
+            "AWS secret access denied",
         ),
         (
-                ClientError(
-                    {
-                        "Error": {
-                            "Code": "ResourceNotFoundException",
-                            "Message": "Secret does not exist in this region",
-                        }
-                    },
-                    "GetSecretValue",
-                ),
-                "Credential secret not found",
+            ClientError(
+                {
+                    "Error": {
+                        "Code": "ResourceNotFoundException",
+                        "Message": "Secret does not exist in this region",
+                    }
+                },
+                "GetSecretValue",
+            ),
+            "Credential secret not found",
         ),
         (
-                RuntimeError("private-credential-value"),
-                "AWS secret retrieval failed",
+            RuntimeError("private-credential-value"),
+            "AWS secret retrieval failed",
         ),
     ],
     ids=["aws-permission-error", "aws-missing-secret", "unexpected-reader-error"],
 )
 def test_secret_retrieval_failure_keeps_safe_diagnostics_and_reports_safe_summary(
-        managed_service, mock_bloodhound_api, caplog, error, summary
+    managed_service, mock_bloodhound_api, caplog, error, summary
 ):
     state = mock_bloodhound_api.app.state
 
@@ -2723,7 +2822,7 @@ def test_secret_retrieval_failure_keeps_safe_diagnostics_and_reports_safe_summar
         state.managed_events.append("retrieve")
         raise error
 
-    managed_service.secrets_manager = AWSSecretsManager(
+    managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(get_secret_value=retrieve)
     )
     with caplog.at_level(logging.DEBUG):
@@ -2753,7 +2852,7 @@ def test_secret_retrieval_failure_keeps_safe_diagnostics_and_reports_safe_summar
 
 @pytest.mark.parametrize("status", [409, 404, 400, 503])
 def test_failed_claim_does_not_retrieve_or_end(
-        managed_service, mock_bloodhound_api, monkeypatch, caplog, status
+    managed_service, mock_bloodhound_api, monkeypatch, caplog, status
 ):
     state = mock_bloodhound_api.app.state
     attempts = (
@@ -2768,14 +2867,14 @@ def test_failed_claim_does_not_retrieve_or_end(
             managed_service._poll()
         else:
             with pytest.raises(ManagedJobProcessingError) as raised:
-                managed_service._poll()
+                managed_service.jobs._poll_managed_jobs()
             assert "raw-provider-secret" not in "".join(
                 traceback.format_exception(raised.value)
             )
 
     assert state.managed_events == ["claim"] * attempts
     assert delays == [bloodhound_enterprise.MANAGED_JOB_CLAIM_RETRY_DELAY_SECONDS] * (
-            attempts - 1
+        attempts - 1
     )
     assert managed_service.secret_requests == managed_service.handoffs == []
     assert state.collector_job_end_requests == []
@@ -2794,7 +2893,7 @@ def test_failed_claim_does_not_retrieve_or_end(
     ],
 )
 def test_claim_retries_ambiguous_transient_failure_for_same_id(
-        managed_service, mock_bloodhound_api, monkeypatch, error
+    managed_service, mock_bloodhound_api, monkeypatch, error
 ):
     original = managed_service.client.request
     claims = []
@@ -2821,7 +2920,7 @@ def test_claim_retries_ambiguous_transient_failure_for_same_id(
 
 
 def test_invalid_claim_response_redacts_parsing_error(
-        mock_service, mock_bloodhound_api, caplog
+    mock_service, mock_bloodhound_api, caplog
 ):
     mock_bloodhound_api.app.state.collector_job_claim_response["id"] = (
         "private-credential-value"
@@ -2836,7 +2935,7 @@ def test_invalid_claim_response_redacts_parsing_error(
 
 @pytest.mark.parametrize("resolved_status", [200, 404])
 def test_exhausted_credential_failure_end_is_retained_and_retried_before_discovery(
-        managed_service, mock_bloodhound_api, monkeypatch, caplog, resolved_status
+    managed_service, mock_bloodhound_api, monkeypatch, caplog, resolved_status
 ):
     state = mock_bloodhound_api.app.state
     from botocore.exceptions import NoCredentialsError
@@ -2844,7 +2943,7 @@ def test_exhausted_credential_failure_end_is_retained_and_retried_before_discove
     def unavailable(**kwargs):
         raise NoCredentialsError()
 
-    managed_service.secrets_manager = AWSSecretsManager(
+    managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(get_secret_value=unavailable)
     )
     max_attempts = bloodhound_enterprise.MANAGED_JOB_END_MAX_ATTEMPTS
@@ -2856,10 +2955,10 @@ def test_exhausted_credential_failure_end_is_retained_and_retried_before_discove
         caplog.at_level(logging.DEBUG),
         pytest.raises(ManagedJobProcessingError) as raised,
     ):
-        managed_service._poll()
+        managed_service.jobs._poll_managed_jobs()
     assert (
-            managed_service._pending_managed_failure
-            == state.collector_job_claim_response["id"]
+        managed_service.jobs._pending_managed_failure
+        == state.collector_job_claim_response["id"]
     )
     assert "raw-provider-secret" not in "".join(
         traceback.format_exception(raised.value)
@@ -2867,30 +2966,30 @@ def test_exhausted_credential_failure_end_is_retained_and_retried_before_discove
     assert "raw-provider-secret" not in caplog.text
     assert all("raw-provider-secret" not in repr(r.__dict__) for r in caplog.records)
     assert delays == [bloodhound_enterprise.MANAGED_JOB_END_RETRY_DELAY_SECONDS] * (
-            max_attempts - 1
+        max_attempts - 1
     )
 
     state.collector_job_end_statuses = [resolved_status]
     managed_service._poll()
-    assert managed_service._pending_managed_failure is None
+    assert managed_service.jobs._pending_managed_failure is None
     assert all(
         request["body"]["failure_message"] == "AWS credentials unavailable"
         for request in state.collector_job_end_requests
     )
     assert (
-            len(state.collector_job_queue_requests)
-            == len(state.collector_job_claim_requests)
-            == 1
+        len(state.collector_job_queue_requests)
+        == len(state.collector_job_claim_requests)
+        == 1
     )
     assert state.managed_events == ["claim"] + ["end"] * (max_attempts + 1)
     assert managed_service.handoffs == []
     assert delays == [bloodhound_enterprise.MANAGED_JOB_END_RETRY_DELAY_SECONDS] * (
-            max_attempts - 1
+        max_attempts - 1
     )
 
 
 def test_managed_poll_skips_nonmatching_queue_entries(
-        managed_service, mock_bloodhound_api
+    managed_service, mock_bloodhound_api
 ):
     state = mock_bloodhound_api.app.state
     jobs = state.collector_job_queue_response["data"]["jobs"]
@@ -2904,51 +3003,46 @@ def test_managed_poll_skips_nonmatching_queue_entries(
     )
     managed_service._poll()
     assert (
-            state.collector_job_claim_requests[0]["job_id"]
-            == "11111111-1111-1111-1111-111111111111"
+        state.collector_job_claim_requests[0]["job_id"]
+        == "11111111-1111-1111-1111-111111111111"
     )
 
 
 def test_managed_runtime_dependency_fails_before_claim_or_legacy_work(
-        managed_service, mock_bloodhound_api
+    managed_service, mock_bloodhound_api
 ):
-    managed_service.managed_job_runner = None
+    managed_service.jobs.managed_job_runner = None
     with pytest.raises(
-            ManagedRuntimeUnavailableError, match="Managed collection runtime is required"
+        ManagedRuntimeUnavailableError, match="Managed collection runtime is required"
     ):
-        managed_service._poll()
+        managed_service.jobs._poll_managed_jobs()
     state = mock_bloodhound_api.app.state
     assert (
-            state.collector_job_claim_requests == state.collector_job_queue_requests == []
+        state.collector_job_claim_requests == state.collector_job_queue_requests == []
     )
     assert state.jobs_available_requests == state.jobs_current_requests == 0
     assert state.job_started is False
 
 
-def test_mode_config_routes_scheduler_to_managed_dependency(mock_service, monkeypatch):
-    monkeypatch.setattr(scheduler_service, "is_managed", lambda: True)
-    service = Service(
-        bhe_uri="http://localhost:8000",
-        token_key="test-key",
-        token_id="test-id",
-        collector_name="openhound-sample",
-    )
-    assert service.managed is True
-    assert service.managed_job_runner == service._run_prepared_managed_job
+def test_mode_config_routes_scheduler_to_managed_dependency(make_service, monkeypatch):
+    monkeypatch.setenv("OPENHOUND__MANAGED", "true")
+    service = make_service(managed=None)
+    assert isinstance(service.jobs, managed_jobs.ManagedJobs)
+    assert service.jobs.managed_job_runner == service.jobs._run_prepared_managed_job
 
 
 def test_runtime_failure_is_sanitized_and_not_reported_as_credential_failure(
-        managed_service, mock_bloodhound_api, caplog
+    managed_service, mock_bloodhound_api, caplog
 ):
     def fail_start(prepared):
         raise ValueError(str(prepared.credentials))
 
-    managed_service.managed_job_runner = fail_start
+    managed_service.jobs.managed_job_runner = fail_start
     with (
         caplog.at_level(logging.DEBUG),
         pytest.raises(ManagedJobProcessingError) as raised,
     ):
-        managed_service._poll()
+        managed_service.jobs._poll_managed_jobs()
     assert "private-credential-value" not in "".join(
         traceback.format_exception(raised.value)
     )
@@ -2963,7 +3057,7 @@ def test_valid_generic_nested_json_is_handed_off_without_field_schema(managed_se
             "source": {"aws": {"arbitrary_field": {"nested": ["value", False, 0, 1.5]}}}
         }
     }
-    managed_service.secrets_manager = AWSSecretsManager(
+    managed_service.jobs.secrets_manager = AWSSecretsManager(
         SimpleNamespace(
             get_secret_value=lambda **kwargs: {"SecretString": json.dumps(credentials)}
         )
@@ -2973,7 +3067,7 @@ def test_valid_generic_nested_json_is_handed_off_without_field_schema(managed_se
 
 
 def test_managed_scheduler_logs_failure_once_and_retries_reporting_next_poll(
-        managed_service, mock_bloodhound_api, monkeypatch, caplog
+    managed_service, mock_bloodhound_api, monkeypatch, caplog
 ):
     state = mock_bloodhound_api.app.state
     state.collector_job_claim_response["secret_key_id"] = None
@@ -2989,7 +3083,7 @@ def test_managed_scheduler_logs_failure_once_and_retries_reporting_next_poll(
 
     def next_poll(seconds):
         assert seconds == managed_service.interval
-        pending_at_sleep.append(managed_service._pending_managed_failure)
+        pending_at_sleep.append(managed_service.jobs._pending_managed_failure)
         if len(pending_at_sleep) == 2:
             managed_service.exit = True
 
@@ -3003,16 +3097,16 @@ def test_managed_scheduler_logs_failure_once_and_retries_reporting_next_poll(
     assert reports == [reports[0], reports[0]]
     assert pending_at_sleep == [state.collector_job_claim_response["id"], None]
     assert (
-            len(state.collector_job_queue_requests)
-            == len(state.collector_job_claim_requests)
-            == 1
+        len(state.collector_job_queue_requests)
+        == len(state.collector_job_claim_requests)
+        == 1
     )
     assert managed_service.handoffs == []
     assert [
-               r.getMessage() for r in caplog.records if "poll failed" in r.getMessage()
-           ] == [
-               f"Managed scheduler poll failed; retrying next poll in {managed_service.interval} seconds."
-           ]
+        r.getMessage() for r in caplog.records if "poll failed" in r.getMessage()
+    ] == [
+        f"Managed scheduler poll failed; retrying next poll in {managed_service.interval} seconds."
+    ]
     assert not any(
         r.getMessage() == "Managed collector job processing failed."
         for r in caplog.records
@@ -3030,7 +3124,7 @@ def test_managed_scheduler_logs_failure_once_and_retries_reporting_next_poll(
     ],
 )
 def test_managed_401_refresh_failure_is_visible_without_debug_logging(
-        managed_service, mock_bloodhound_api, monkeypatch, caplog, stage, failure, expected
+    managed_service, mock_bloodhound_api, monkeypatch, caplog, stage, failure, expected
 ):
     from botocore.exceptions import CredentialRetrievalError, NoRegionError
 
@@ -3058,14 +3152,19 @@ def test_managed_401_refresh_failure_is_visible_without_debug_logging(
 
     def next_poll(seconds):
         assert seconds == managed_service.interval
+        if stage == "end":
+            assert managed_service.jobs._pending_managed_failure is not None
+            # Let shutdown reconcile the retained report after the logged failure.
+            monkeypatch.setattr(
+                managed_service.client, "end_managed_job", lambda *args, **kwargs: None
+            )
         managed_service.exit = True
 
     monkeypatch.setattr(bloodhound.BloodHound, "request", unauthorized)
-    monkeypatch.setattr(managed_service, "_poll_management", lambda: False)
     monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
     monkeypatch.setattr(scheduler_service.time, "sleep", next_poll)
     if stage == "end":
-        managed_service._pending_managed_failure = (
+        managed_service.jobs._pending_managed_failure = (
             "11111111-1111-1111-1111-111111111111"
         )
 
@@ -3085,8 +3184,7 @@ def test_managed_401_refresh_failure_is_visible_without_debug_logging(
     assert managed_service.handoffs == []
     assert mock_bloodhound_api.app.state.collector_job_end_requests == []
     assert f"retrying next poll in {managed_service.interval} seconds" in caplog.text
-    if stage == "end":
-        assert managed_service._pending_managed_failure is not None
+    assert managed_service.jobs._pending_managed_failure is None
 
 
 @pytest.fixture
@@ -3102,8 +3200,180 @@ def stateful_managed_service(managed_service, mock_bloodhound_api):
     return managed_service
 
 
+@pytest.mark.parametrize("pending", ["claim", "start", "failure"])
+def test_managed_scheduler_reconciles_reserved_job_while_draining(
+    stateful_managed_service, mock_bloodhound_api, monkeypatch, pending
+):
+    service = stateful_managed_service
+    state = mock_bloodhound_api.app.state
+    state.collector_job_lost_claim_responses = 0
+    job_id = state.collector_job_claim_response["id"]
+    service.status = service.jobs.status = SchedulerStatus()
+    service.jobs.managed_job_runner = service.jobs._run_prepared_managed_job
+    completed = Future()
+    completed.set_result(Result({}, job_id))
+    monkeypatch.setattr(service.worker.executor, "submit", lambda *args: completed)
+
+    method = {
+        "claim": "claim_managed_job",
+        "start": "start_collector_job",
+        "failure": "end_managed_job",
+    }[pending]
+    if pending == "failure":
+        state.collector_job_claim_response["secret_key_id"] = None
+    original = getattr(service.client, method)
+    attempts = []
+
+    def flaky_request(*args, **kwargs):
+        attempts.append(service.status.snapshot()["state"])
+        if pending == "start":
+            # Simulate BHE accepting start before the client loses the response.
+            original(*args, **kwargs)
+        if len(attempts) <= 2:
+            raise requests.Timeout("Temporary response loss")
+        if pending != "start":
+            return original(*args, **kwargs)
+
+    def begin_shutdown(seconds):
+        assert seconds == service.interval
+        service._exit_handler(scheduler_service.signal.SIGTERM, None)
+        return True
+
+    def wait_for_retry(seconds):
+        assert seconds == service.interval
+        assert attempts == ["busy", "draining"]
+        assert service.status.snapshot()["occupied_slots"] == 1
+
+    monkeypatch.setattr(service.client, method, flaky_request)
+    monkeypatch.setattr(service.status, "wait_for_shutdown", begin_shutdown)
+    monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(scheduler_service.time, "sleep", wait_for_retry)
+
+    service.start()
+
+    assert attempts == ["busy", "draining", "draining"]
+    assert len(state.collector_job_queue_requests) == 1
+    assert state.collector_job_end_requests[0]["body"]["outcome"] == (
+        "failed" if pending == "failure" else "succeeded"
+    )
+    assert len(state.collector_job_end_requests) == 1
+    assert service.worker.future is None
+    assert service.jobs._pending_managed_claim is None
+    assert service.jobs._pending_managed_start is None
+    assert service.jobs._pending_managed_failure is None
+    assert service.status.snapshot()["jobs"] == {}
+    assert service.status.snapshot()["state"] == "draining"
+
+
+@pytest.mark.parametrize(
+    "pending,request_duration",
+    [("claim", 0), ("start", 0), ("failure", 0), ("failure", 61)],
+)
+def test_managed_scheduler_stops_reconciliation_at_drain_deadline(
+    stateful_managed_service,
+    mock_bloodhound_api,
+    monkeypatch,
+    caplog,
+    pending,
+    request_duration,
+):
+    service = stateful_managed_service
+    state = mock_bloodhound_api.app.state
+    state.collector_job_lost_claim_responses = 0
+    job_id = state.collector_job_claim_response["id"]
+    service.status = service.jobs.status = SchedulerStatus()
+    service.jobs.managed_job_runner = service.jobs._run_prepared_managed_job
+    service.interval = 25
+
+    method = {
+        "claim": "claim_managed_job",
+        "start": "start_collector_job",
+        "failure": "end_managed_job",
+    }[pending]
+    if pending == "failure":
+        state.collector_job_claim_response["secret_key_id"] = None
+    original = getattr(service.client, method)
+    now = 0
+    attempts = []
+    waits = []
+    shutdowns = []
+
+    def lose_response(request_job_id, *args, **kwargs):
+        nonlocal now
+        assert request_job_id == job_id
+        if pending != "failure":
+            original(request_job_id, *args, **kwargs)
+        if service.status.draining:
+            attempts.append(now)
+            now += request_duration
+        raise requests.Timeout("Temporary response loss")
+
+    def wait(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+        # Bound the test even against the original retry loop.
+        assert now <= 60
+
+    monkeypatch.setattr(service.client, method, lose_response)
+    with pytest.raises(ManagedJobProcessingError):
+        service.jobs._poll_managed_jobs()
+    assert service.status.snapshot()["occupied_slots"] == 1
+    service.status.draining = True
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=wait)
+    monkeypatch.setattr(scheduler_service, "time", clock)
+    monkeypatch.setattr(managed_jobs, "time", clock)
+    monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(service.worker, "close", lambda: shutdowns.append(now))
+
+    service.start()
+
+    assert attempts == ([0] if request_duration else [0, 25, 50])
+    assert waits == ([] if request_duration else [25, 25, 10])
+    assert shutdowns == [max(request_duration, 60)]
+    assert len(state.collector_job_queue_requests) == 1
+    assert state.collector_job_end_requests == []
+    assert state.collector_job_active_id == job_id
+    assert service.worker.executor.submitted == []
+    assert service.jobs._pending_managed_claim is None
+    assert service.jobs._pending_managed_start is None
+    assert service.jobs._pending_managed_failure is None
+    assert service.status.snapshot()["jobs"] == {}
+    warnings = [
+        record for record in caplog.records if "shutdown deadline" in record.message
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].job_id == job_id
+    assert "BHE state is unconfirmed" in warnings[0].message
+
+
+def test_managed_scheduler_does_not_claim_discovered_job_after_shutdown(
+    managed_service, mock_bloodhound_api, monkeypatch
+):
+    service = managed_service
+    service.status = service.jobs.status = SchedulerStatus()
+    discover = service.jobs.check_managed_collector_jobs
+
+    def discover_while_stopping():
+        job = discover()
+        service._exit_handler(scheduler_service.signal.SIGTERM, None)
+        return job
+
+    monkeypatch.setattr(
+        service.jobs, "check_managed_collector_jobs", discover_while_stopping
+    )
+    monkeypatch.setattr(scheduler_service.signal, "signal", lambda *args: None)
+
+    service.start()
+
+    state = mock_bloodhound_api.app.state
+    assert len(state.collector_job_queue_requests) == 1
+    assert state.collector_job_claim_requests == []
+    assert service.status.snapshot()["jobs"] == {}
+
+
 def test_committed_claim_with_lost_responses_is_reconciled_before_discovery(
-        stateful_managed_service, mock_bloodhound_api, monkeypatch, caplog
+    stateful_managed_service, mock_bloodhound_api, monkeypatch, caplog
 ):
     service = stateful_managed_service
     state = mock_bloodhound_api.app.state
@@ -3112,10 +3382,10 @@ def test_committed_claim_with_lost_responses_is_reconciled_before_discovery(
     monkeypatch.setattr(bloodhound_enterprise.time, "sleep", delays.append)
 
     with caplog.at_level(logging.DEBUG), pytest.raises(ManagedJobProcessingError):
-        service._poll()
+        service.jobs._poll_managed_jobs()
 
     assert state.collector_job_active_id == job_id
-    assert service._pending_managed_claim == job_id
+    assert service.jobs._pending_managed_claim == job_id
     assert service.secret_requests == service.handoffs == []
     assert state.collector_job_end_requests == []
     assert delays == [bloodhound_enterprise.MANAGED_JOB_CLAIM_RETRY_DELAY_SECONDS] * 3
@@ -3129,7 +3399,7 @@ def test_committed_claim_with_lost_responses_is_reconciled_before_discovery(
     discovery_count = len(state.collector_job_queue_requests)
     with caplog.at_level(logging.DEBUG):
         service._poll()
-    assert service._pending_managed_claim is None
+    assert service.jobs._pending_managed_claim is None
     assert service.secret_requests == ["private-secret-reference"]
     (prepared,) = service.handoffs
     assert str(prepared.job.id) == job_id
@@ -3145,22 +3415,22 @@ def test_committed_claim_with_lost_responses_is_reconciled_before_discovery(
 
 @pytest.mark.parametrize("status", [404, 409])
 def test_definitive_claim_rejection_clears_pending_id_without_credentials_or_end(
-        stateful_managed_service, mock_bloodhound_api, monkeypatch, status
+    stateful_managed_service, mock_bloodhound_api, monkeypatch, status
 ):
     service = stateful_managed_service
     state = mock_bloodhound_api.app.state
     monkeypatch.setattr(bloodhound_enterprise.time, "sleep", lambda seconds: None)
     with pytest.raises(ManagedJobProcessingError):
-        service._poll()
+        service.jobs._poll_managed_jobs()
 
     state.collector_job_claim_statuses = [status]
     if status == 404:
         with pytest.raises(ManagedJobProcessingError):
-            service._poll()
+            service.jobs._poll_managed_jobs()
     else:
         service._poll()
 
-    assert service._pending_managed_claim is None
+    assert service.jobs._pending_managed_claim is None
     assert service.secret_requests == service.handoffs == []
     assert state.collector_job_end_requests == []
     assert len(state.collector_job_queue_requests) == 1
@@ -3189,15 +3459,15 @@ def test_definitive_claim_rejection_clears_pending_id_without_credentials_or_end
     ],
 )
 def test_unusable_claim_response_blocks_credentials_and_retains_id(
-        managed_service, mock_bloodhound_api, field, value, caplog
+    managed_service, mock_bloodhound_api, field, value, caplog
 ):
     state = mock_bloodhound_api.app.state
     job_id = state.collector_job_claim_response["id"]
     state.collector_job_claim_response[field] = value
     with caplog.at_level(logging.DEBUG), pytest.raises(ManagedJobProcessingError):
-        managed_service._poll()
+        managed_service.jobs._poll_managed_jobs()
 
-    assert managed_service._pending_managed_claim == job_id
+    assert managed_service.jobs._pending_managed_claim == job_id
     assert managed_service.secret_requests == managed_service.handoffs == []
     assert state.collector_job_end_requests == []
     assert "Managed claim response does not confirm a usable claim." in caplog.text
@@ -3208,7 +3478,7 @@ def test_unusable_claim_response_blocks_credentials_and_retains_id(
 
 
 def test_lease_expiring_during_secret_retrieval_blocks_handoff(
-        managed_service, mock_bloodhound_api, monkeypatch
+    managed_service, mock_bloodhound_api, monkeypatch
 ):
     state = mock_bloodhound_api.app.state
     expires_at = datetime.fromisoformat(
@@ -3216,14 +3486,14 @@ def test_lease_expiring_during_secret_retrieval_blocks_handoff(
     )
     clock = iter([expires_at - timedelta(seconds=1), expires_at + timedelta(seconds=1)])
     monkeypatch.setattr(
-        scheduler_service, "datetime", SimpleNamespace(now=lambda timezone: next(clock))
+        managed_jobs, "datetime", SimpleNamespace(now=lambda timezone: next(clock))
     )
     with pytest.raises(ManagedJobProcessingError):
-        managed_service._poll()
+        managed_service.jobs._poll_managed_jobs()
 
     assert (
-            managed_service._pending_managed_claim
-            == state.collector_job_claim_response["id"]
+        managed_service.jobs._pending_managed_claim
+        == state.collector_job_claim_response["id"]
     )
     assert managed_service.secret_requests == ["private-secret-reference"]
     assert managed_service.handoffs == []
@@ -3231,7 +3501,7 @@ def test_lease_expiring_during_secret_retrieval_blocks_handoff(
 
 
 def test_malformed_committed_claim_response_keeps_id_until_reconciled(
-        stateful_managed_service, mock_bloodhound_api, caplog
+    stateful_managed_service, mock_bloodhound_api, caplog
 ):
     service = stateful_managed_service
     state = mock_bloodhound_api.app.state
@@ -3239,28 +3509,28 @@ def test_malformed_committed_claim_response_keeps_id_until_reconciled(
     state.collector_job_lost_claim_responses = 0
     state.collector_job_claim_response["id"] = "raw-provider-secret"
     with caplog.at_level(logging.DEBUG), pytest.raises(ManagedJobProcessingError):
-        service._poll()
+        service.jobs._poll_managed_jobs()
 
     assert state.collector_job_active_id == job_id
-    assert service._pending_managed_claim == job_id
+    assert service.jobs._pending_managed_claim == job_id
     assert service.secret_requests == service.handoffs == []
     assert state.collector_job_end_requests == []
     assert "raw-provider-secret" not in caplog.text
 
     state.collector_job_claim_response["id"] = job_id
     service._poll()
-    assert service._pending_managed_claim is None
+    assert service.jobs._pending_managed_claim is None
     assert len(state.collector_job_queue_requests) == 1
     assert len(service.handoffs) == 1
     assert str(service.handoffs[0].job.id) == job_id
 
 
 def test_managed_scheduler_skips_legacy_calls_without_collection_runtime(
-        managed_service, mock_bloodhound_api, monkeypatch, caplog
+    managed_service, mock_bloodhound_api, monkeypatch, caplog
 ):
     service = managed_service
     state = mock_bloodhound_api.app.state
-    service.managed_job_runner = None
+    service.jobs.managed_job_runner = None
     state.management_operations = [_support_bundle_operation()]
     polls = []
 
@@ -3282,49 +3552,48 @@ def test_managed_scheduler_skips_legacy_calls_without_collection_runtime(
     assert state.artifact_completed is False
     assert state.operation_end_payload is None
     assert (
-            state.collector_job_queue_requests == state.collector_job_claim_requests == []
+        state.collector_job_queue_requests == state.collector_job_claim_requests == []
     )
     assert state.jobs_available_requests == state.jobs_current_requests == 0
     assert state.job_started is False
     assert service.handoffs == []
     assert (
-            "Managed collection runtime is unavailable; retrying next poll." in caplog.text
+        "Managed collection runtime is unavailable; retrying next poll." in caplog.text
     )
 
 
 @pytest.mark.parametrize("pending", ["claim", "failure"])
 def test_managed_recovery_continues_without_legacy_management(
-        managed_service, mock_bloodhound_api, monkeypatch, pending
+    managed_service, mock_bloodhound_api, pending
 ):
     service = managed_service
+    jobs = service.jobs
     state = mock_bloodhound_api.app.state
     state.management_operations = [_support_bundle_operation()]
     job_id = state.collector_job_claim_response["id"]
     if pending == "claim":
-        service._pending_managed_claim = job_id
+        jobs._pending_managed_claim = job_id
     else:
-        service._pending_managed_failure = job_id
-    sent = []
-    monkeypatch.setattr(service, "_send_support_bundle", sent.append)
+        jobs._pending_managed_failure = job_id
 
     service._poll()
 
     assert state.management_available_requests == 0
-    assert sent == []
+    assert state.operation_started is False
     assert state.collector_job_queue_requests == []
-    assert service._pending_managed_claim is service._pending_managed_failure is None
+    assert jobs._pending_managed_claim is jobs._pending_managed_failure is None
     assert state.managed_events == (
         ["claim", "retrieve", "start_handoff"] if pending == "claim" else ["end"]
     )
 
     service._poll()
     assert state.management_available_requests == 0
-    assert sent == []
+    assert state.operation_started is False
     assert len(state.collector_job_queue_requests) == 1
 
 
 def test_support_bundle_tracebacks_preserve_aws_auth_context(
-        mock_service, monkeypatch, caplog
+    mock_service, monkeypatch, caplog
 ):
     secret_reference = "private-bootstrap-secret-reference"
     provider_message = "private-aws-provider-message"
@@ -3347,7 +3616,7 @@ def test_support_bundle_tracebacks_preserve_aws_auth_context(
     monkeypatch.setattr(bloodhound.BloodHound, "request", expired_token)
     operation = ManagementOperation.model_validate(_support_bundle_operation())
     with caplog.at_level(logging.DEBUG), pytest.raises(SecretPermissionError) as raised:
-        mock_service._send_support_bundle(operation)
+        mock_service.jobs._send_support_bundle(operation)
 
     assert "Secrets Manager GetSecretValue" in caplog.text
     assert "AccessDeniedException" in caplog.text
@@ -3359,7 +3628,7 @@ def test_support_bundle_tracebacks_preserve_aws_auth_context(
 
 
 def test_managed_worker_resolves_nested_configuration_before_pipeline(
-        monkeypatch, caplog
+    monkeypatch, caplog
 ):
     collector = SimpleNamespace(
         name="sample",
@@ -3369,7 +3638,7 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
     )
     observed_configuration = {}
     monkeypatch.setattr(
-        scheduler_service.CollectorManager,
+        scheduler_worker.CollectorManager,
         "from_entrypoint",
         lambda: SimpleNamespace(collectors=[collector]),
     )
@@ -3382,7 +3651,7 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
         )
         return {"collect": []}
 
-    monkeypatch.setattr(scheduler_service.dataflow, "pipeline", capture_pipeline)
+    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", capture_pipeline)
 
     with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
         result = _subprocess_collect(
@@ -3413,37 +3682,37 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
     "params,secrets,reason",
     [
         (
-                {"private-key": "private-credential-value"},
-                {},
-                "flat configuration is not supported",
+            {"private-key": "private-credential-value"},
+            {},
+            "flat configuration is not supported",
         ),
         (
-                CLAIMED_PARAMS,
-                {"private-key": "private-credential-value"},
-                "flat configuration is not supported",
+            CLAIMED_PARAMS,
+            {"private-key": "private-credential-value"},
+            "flat configuration is not supported",
         ),
         (
-                {},
-                COLLECTOR_SECRETS,
-                "must be a non-empty nested JSON object",
+            {},
+            COLLECTOR_SECRETS,
+            "must be a non-empty nested JSON object",
         ),
         (
-                {
-                    "sources": {
+            {
+                "sources": {
                         "source": {"sample": {"node_count": "private-credential-value"}}
-                    }
-                },
-                {},
-                "could not be resolved; check setting types and required fields",
+                }
+            },
+            {},
+            "could not be resolved; check setting types and required fields",
         ),
         (
-                CLAIMED_PARAMS,
-                {
-                    "sources": {
+            CLAIMED_PARAMS,
+            {
+                "sources": {
                         "source": {"sample": {"node_count": "private-credential-value"}}
-                    }
-                },
-                "could not be resolved; check setting types and required fields",
+                }
+            },
+            "could not be resolved; check setting types and required fields",
         ),
     ],
     ids=[
@@ -3455,16 +3724,16 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
     ],
 )
 def test_managed_configuration_failure_is_logged_and_reported_with_the_same_reason(
-        mock_service,
-        mock_bloodhound_api,
-        monkeypatch,
-        caplog,
-        params,
-        secrets,
-        reason,
+    mock_managed_service,
+    mock_bloodhound_api,
+    monkeypatch,
+    caplog,
+    params,
+    secrets,
+    reason,
 ):
     monkeypatch.setattr(
-        scheduler_service.dataflow,
+        scheduler_worker.dataflow,
         "pipeline",
         lambda extension: {
             "node_count": dlt.config.get("sources.source.sample.node_count", int)
@@ -3483,10 +3752,10 @@ def test_managed_configuration_failure_is_logged_and_reported_with_the_same_reas
 
     future = Future()
     future.set_exception(error.value)
-    mock_service.managed = True
-    mock_service.job_running = mock_service.managed_job_id = "collector-job-123"
-    mock_service.future = future
-    mock_service._handle_completed_job(future)
+    worker = mock_managed_service.worker
+    worker.job_running = "collector-job-123"
+    worker.future = future
+    mock_managed_service.jobs._handle_completed_job("collector-job-123")
 
     (request,) = mock_bloodhound_api.app.state.collector_job_end_requests
     assert request["body"]["outcome"] == "failed"
@@ -3496,8 +3765,8 @@ def test_managed_configuration_failure_is_logged_and_reported_with_the_same_reas
         record
         for record in caplog.records
         if record.name == "openhound.scheduler.service"
-           and record.levelno == logging.ERROR
-           and record.getMessage().startswith(
+        and record.levelno == logging.ERROR
+        and record.getMessage().startswith(
             "Managed job collector-job-123 configuration"
         )
     ]
@@ -3505,14 +3774,9 @@ def test_managed_configuration_failure_is_logged_and_reported_with_the_same_reas
         f"Managed job collector-job-123 configuration is invalid: {message}"
     )
     assert record.job_id == "collector-job-123"
-    assert record.collector_extension == mock_service.collector_name
+    assert record.collector_extension == worker.collector_name
     assert record.exc_info is None
-    assert (
-            mock_service.future
-            is mock_service.job_running
-            is mock_service.managed_job_id
-            is None
-    )
+    assert worker.future is worker.job_running is None
     assert "private-key" not in caplog.text
     assert "private-credential-value" not in caplog.text
     assert all(
@@ -3527,7 +3791,7 @@ def test_managed_worker_registers_real_sample_source_in_a_fresh_process(monkeypa
     code = """
 from pathlib import Path
 from openhound.core.collect import Collector
-from openhound.scheduler.service import _subprocess_collect, dataflow
+from openhound.scheduler.worker import _subprocess_collect, dataflow
 
 def inspect_source(self, source):
     return {"node_count": len(list(source.with_resources("computer")))}
@@ -3567,17 +3831,22 @@ class FakeClock:
         self.now += seconds
         self.on_sleep(self.now)
 
+    def install(self, monkeypatch):
+        monkeypatch.setattr(scheduler_service, "time", self)
+        monkeypatch.setattr(managed_jobs, "time", self)
+
 
 @pytest.fixture
 def enabled_managed_heartbeats(monkeypatch):
     """Keep the deferred heartbeat implementation covered until BHE supports it."""
-    monkeypatch.setattr(scheduler_service, "_MANAGED_HEARTBEATS_DISABLED", False)
+    monkeypatch.setattr(managed_jobs, "_MANAGED_HEARTBEATS_DISABLED", False)
 
 
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_managed_job_uses_shared_poll_loop_without_polling_for_new_jobs(
-        mock_service, mock_bloodhound_api, monkeypatch, caplog
+    mock_managed_service, mock_bloodhound_api, monkeypatch, caplog
 ):
+    service = mock_managed_service
     future = Future()
     submitted = []
 
@@ -3589,11 +3858,11 @@ def test_managed_job_uses_shared_poll_loop_without_polling_for_new_jobs(
         return future
 
     clock = FakeClock()
-    monkeypatch.setattr(mock_service.executor, "submit", submit)
-    monkeypatch.setattr(scheduler_service, "time", clock)
+    monkeypatch.setattr(service.worker.executor, "submit", submit)
+    clock.install(monkeypatch)
     monkeypatch.setattr(
-        mock_service,
-        "check_jobs",
+        service.jobs,
+        "check_managed_collector_jobs",
         lambda: pytest.fail("job polling must stop during managed collection"),
     )
 
@@ -3601,33 +3870,33 @@ def test_managed_job_uses_shared_poll_loop_without_polling_for_new_jobs(
         pytest.fail("managed jobs must use the heartbeat endpoint")
 
     monkeypatch.setattr(
-        mock_service.client.__class__,
+        service.client.__class__,
         "jobs_current",
         property(fail_unmanaged_checkin),
     )
 
     with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
-        mock_service.run_claimed_job(
+        service.jobs.run_claimed_job(
             "collector-job-123", {"node_count": 4}, {"token": "secret-value"}
         )
-        assert mock_service.job_running == "collector-job-123"
+        assert service.worker.job_running == "collector-job-123"
         for now, expected_heartbeats in (
-                (0, 0),
-                (299, 0),
-                (300, 1),
-                (599, 1),
-                (600, 2),
+            (0, 0),
+            (299, 0),
+            (300, 1),
+            (599, 1),
+            (600, 2),
         ):
             clock.now = now
-            mock_service._poll()
+            service._poll()
             assert (
-                    len(mock_bloodhound_api.app.state.collector_job_heartbeat_requests)
-                    == expected_heartbeats
+                len(mock_bloodhound_api.app.state.collector_job_heartbeat_requests)
+                == expected_heartbeats
             )
         future.set_result(Result(results={"collect": []}, job_id="collector-job-123"))
         clock.now = 630
-        monkeypatch.setattr(mock_service, "check_jobs", lambda: None)
-        mock_service._poll()
+        monkeypatch.setattr(service.jobs, "check_managed_collector_jobs", lambda: None)
+        service._poll()
 
     assert submitted[0][1:] == (
         "openhound-sample",
@@ -3646,34 +3915,35 @@ def test_managed_job_uses_shared_poll_loop_without_polling_for_new_jobs(
     assert mock_bloodhound_api.app.state.collector_job_end_requests == [
         {"job_id": "collector-job-123", "body": {"outcome": "succeeded"}}
     ]
-    assert mock_service.future is None
-    assert mock_service.job_running is None
+    assert service.worker.future is None
+    assert service.worker.job_running is None
     assert "claimed successfully" not in caplog.text
     assert "started successfully" in caplog.text
     assert "heartbeat succeeded" in caplog.text
     assert "secret-value" not in caplog.text
 
 
-def test_managed_start_failure_does_not_launch_worker(mock_service, monkeypatch):
+def test_managed_start_failure_does_not_launch_worker(
+    mock_managed_service, monkeypatch
+):
+    service = mock_managed_service
     monkeypatch.setattr(
-        mock_service.client,
+        service.client,
         "start_collector_job",
         lambda job_id: (_ for _ in ()).throw(BloodHoundHTTPError("conflict", 409)),
     )
     monkeypatch.setattr(
-        mock_service.executor,
+        service.worker.executor,
         "submit",
         lambda *args: pytest.fail("worker must not launch after start failure"),
     )
 
     with pytest.raises(BloodHoundHTTPError) as error:
-        mock_service.run_claimed_job("collector-job-123", {}, {})
+        service.jobs.run_claimed_job("collector-job-123", {}, {})
 
     assert error.value.code == 409
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
-    assert mock_service.next_heartbeat_at is None
+    assert service.worker.future is service.worker.job_running is None
+    assert service.jobs.next_heartbeat_at is None
 
 
 @pytest.mark.parametrize(
@@ -3683,55 +3953,63 @@ def test_managed_start_failure_does_not_launch_worker(mock_service, monkeypatch)
         ("collector-job-123", False, "Unmanaged job IDs must be integers"),
     ],
 )
-def test_launch_job_rejects_invalid_id_type_before_start(
-        mock_service, mock_bloodhound_api, job_id, managed, message
+def test_job_handler_rejects_invalid_id_type_before_start(
+    make_service, mock_bloodhound_api, job_id, managed, message
 ):
+    service = make_service(managed=managed)
     with pytest.raises(TypeError, match=message):
-        mock_service._launch_job(job_id, managed=managed)
+        if managed:
+            service.jobs.run_claimed_job(job_id, {}, {})
+        else:
+            service.jobs._start_job(SimpleNamespace(id=job_id))
 
     assert mock_bloodhound_api.app.state.collector_job_start_requests == []
     assert mock_bloodhound_api.app.state.job_started is False
-    assert mock_service.executor.submitted == []
-    assert mock_service.future is mock_service.job_running is None
+    assert service.worker.executor.submitted == []
+    assert service.worker.future is service.worker.job_running is None
 
 
-def test_managed_runtime_normalizes_uuid_at_entry(mock_service, mock_bloodhound_api):
+def test_managed_runtime_normalizes_uuid_at_entry(
+    mock_managed_service, mock_bloodhound_api
+):
     job_id = UUID("e0d43dbd-2cdf-4d68-9a81-2f95cd58a92f")
 
-    mock_service.run_claimed_job(job_id, {}, {})
+    mock_managed_service.jobs.run_claimed_job(job_id, {}, {})
 
     assert mock_bloodhound_api.app.state.collector_job_start_requests == [
         (str(job_id), b"")
     ]
-    assert mock_service.job_running == mock_service.managed_job_id == str(job_id)
-    args, _, _ = mock_service.executor.submitted[0]
+    assert mock_managed_service.worker.job_running == str(job_id)
+    args, _, _ = mock_managed_service.worker.executor.submitted[0]
     assert args[2] == str(job_id)
 
 
 def test_claimed_job_cannot_start_while_another_job_runs(
-        mock_service, mock_bloodhound_api
+    mock_managed_service, mock_bloodhound_api
 ):
-    mock_service.job_running = 123
-    mock_service.future = Future()
+    service = mock_managed_service
+    service.jobs.run_claimed_job("first-job", {}, {})
 
-    with pytest.raises(RuntimeError, match="Job 123 is already running"):
-        mock_service.run_claimed_job("collector-job-123", {}, {})
+    with pytest.raises(RuntimeError, match="Job first-job is already running"):
+        service.jobs.run_claimed_job("collector-job-123", {}, {})
 
-    assert mock_bloodhound_api.app.state.collector_job_start_requests == []
-    assert mock_service.job_running == 123
+    assert mock_bloodhound_api.app.state.collector_job_start_requests == [
+        ("first-job", b"")
+    ]
+    assert service.worker.job_running == "first-job"
 
 
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_transient_managed_heartbeat_failures_keep_collection_running(
-        mock_service, mock_bloodhound_api, monkeypatch, caplog
+    mock_managed_service, mock_bloodhound_api, monkeypatch, caplog
 ):
+    service = mock_managed_service
     future = Future()
     attempts = []
 
     clock = FakeClock()
-    monkeypatch.setattr(mock_service.executor, "submit", lambda *args: future)
-    monkeypatch.setattr(scheduler_service, "time", clock)
-    monkeypatch.setattr(mock_service, "check_jobs", lambda: None)
+    monkeypatch.setattr(service.worker.executor, "submit", lambda *args: future)
+    clock.install(monkeypatch)
 
     def heartbeat(job_id):
         attempts.append(clock.now)
@@ -3740,16 +4018,16 @@ def test_transient_managed_heartbeat_failures_keep_collection_running(
         if len(attempts) == 2:
             raise BloodHoundHTTPError("temporary failure", 503)
 
-    monkeypatch.setattr(mock_service.client, "heartbeat_collector_job", heartbeat)
+    monkeypatch.setattr(service.client, "heartbeat_collector_job", heartbeat)
 
     with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
-        mock_service.run_claimed_job("collector-job-123", {}, {})
+        service.jobs.run_claimed_job("collector-job-123", {}, {})
         for now in (300, 600, 900):
             clock.now = now
-            mock_service._poll()
+            service._poll()
         future.set_result(Result(results={}, job_id="collector-job-123"))
         clock.now = 930
-        mock_service._poll()
+        service._poll()
 
     assert attempts == [300, 600, 900]
     assert mock_bloodhound_api.app.state.collector_job_end_requests == [
@@ -3762,12 +4040,13 @@ def test_transient_managed_heartbeat_failures_keep_collection_running(
 @pytest.mark.parametrize("during_shutdown", [False, True], ids=["poll", "shutdown"])
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_managed_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
-        mock_service, mock_bloodhound_api, monkeypatch, during_shutdown
+    mock_managed_service, mock_bloodhound_api, monkeypatch, during_shutdown
 ):
+    service = mock_managed_service
     future = Future()
     future.set_running_or_notify_cancel()
     events = []
-    executor = mock_service.executor
+    executor = service.worker.executor
 
     class Worker:
         def kill(self):
@@ -3784,39 +4063,37 @@ def test_managed_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
 
     monkeypatch.setattr(executor, "shutdown", shutdown)
     clock = FakeClock()
-    monkeypatch.setattr(scheduler_service, "time", clock)
+    clock.install(monkeypatch)
 
     def lose_claim(job_id):
         raise BloodHoundHTTPError("claim lost", 404)
 
-    monkeypatch.setattr(mock_service.client, "heartbeat_collector_job", lose_claim)
-    mock_service.run_claimed_job("collector-job-123", {}, {})
+    monkeypatch.setattr(service.client, "heartbeat_collector_job", lose_claim)
+    service.jobs.run_claimed_job("collector-job-123", {}, {})
     clock.now = 300
     if during_shutdown:
-        mock_service._shutdown()
+        service._shutdown()
     else:
-        mock_service._poll()
-        monkeypatch.setattr(mock_service, "check_jobs", lambda: None)
-        mock_service._poll()
+        service._poll()
+        service._poll()
 
     assert events == ["kill", "join"]
     assert future.cancelled() is False  # A running future cannot simply be cancelled.
-    assert mock_service.executor is not executor
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
-    assert mock_service.next_heartbeat_at is None
+    assert service.worker.executor is not executor
+    assert service.worker.future is service.worker.job_running is None
+    assert service.jobs.next_heartbeat_at is None
     assert mock_bloodhound_api.app.state.collector_job_end_requests == []
     assert mock_bloodhound_api.app.state.job_ended is False
 
 
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_managed_heartbeat_claim_loss_kills_a_real_running_process(
-        mock_service, mock_bloodhound_api, monkeypatch
+    mock_managed_service, mock_bloodhound_api, monkeypatch
 ):
+    service = mock_managed_service
     executor = ProcessPoolExecutor(max_workers=1, max_tasks_per_child=1)
     original_submit = executor.submit
-    mock_service.executor = executor
+    service.worker.executor = executor
     monkeypatch.setattr(
         executor, "submit", lambda *args: original_submit(time.sleep, 60)
     )
@@ -3824,10 +4101,10 @@ def test_managed_heartbeat_claim_loss_kills_a_real_running_process(
     def lose_claim(job_id):
         raise BloodHoundHTTPError("claim lost", 404)
 
-    monkeypatch.setattr(mock_service.client, "heartbeat_collector_job", lose_claim)
+    monkeypatch.setattr(service.client, "heartbeat_collector_job", lose_claim)
     try:
-        mock_service.run_claimed_job("collector-job-123", {}, {})
-        future = mock_service.future
+        service.jobs.run_claimed_job("collector-job-123", {}, {})
+        future = service.worker.future
         deadline = time.monotonic() + 10
         while not future.running() and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -3835,31 +4112,31 @@ def test_managed_heartbeat_claim_loss_kills_a_real_running_process(
         workers = list(executor._processes.values())
         assert workers and all(worker.is_alive() for worker in workers)
 
-        mock_service.next_heartbeat_at = 0
-        mock_service._poll()
+        service.jobs.next_heartbeat_at = 0
+        service._poll()
 
         assert all(not worker.is_alive() for worker in workers)
         assert future.done()
-        assert mock_service.future is None
-        assert mock_service.executor is not executor
+        assert service.worker.future is None
+        assert service.worker.executor is not executor
         assert mock_bloodhound_api.app.state.collector_job_end_requests == []
     finally:
         for worker in list((executor._processes or {}).values()):
             worker.kill()
         executor.shutdown(wait=True, cancel_futures=True)
-        mock_service.executor.shutdown(wait=True, cancel_futures=True)
+        service.worker.close()
 
 
 def test_managed_worker_failure_ends_job_failed(
-        mock_service, mock_bloodhound_api, monkeypatch
+    mock_managed_service, mock_bloodhound_api, monkeypatch
 ):
+    service = mock_managed_service
     future = Future()
     future.set_exception(RuntimeError("worker error"))
-    monkeypatch.setattr(mock_service.executor, "submit", lambda *args: future)
-    monkeypatch.setattr(mock_service, "check_jobs", lambda: None)
+    monkeypatch.setattr(service.worker.executor, "submit", lambda *args: future)
 
-    mock_service.run_claimed_job("collector-job-123", {}, {})
-    mock_service._poll()
+    service.jobs.run_claimed_job("collector-job-123", {}, {})
+    service._poll()
 
     assert mock_bloodhound_api.app.state.collector_job_heartbeat_requests == []
     assert mock_bloodhound_api.app.state.collector_job_end_requests == [
@@ -3875,8 +4152,9 @@ def test_managed_worker_failure_ends_job_failed(
 
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_shutdown_keeps_heartbeating_until_managed_worker_finishes(
-        mock_service, mock_bloodhound_api, monkeypatch
+    mock_managed_service, mock_bloodhound_api, monkeypatch
 ):
+    service = mock_managed_service
     future = Future()
 
     def finish_worker(now):
@@ -3884,11 +4162,11 @@ def test_shutdown_keeps_heartbeating_until_managed_worker_finishes(
             future.set_result(Result(results={}, job_id="collector-job-123"))
 
     clock = FakeClock(finish_worker)
-    monkeypatch.setattr(mock_service.executor, "submit", lambda *args: future)
-    monkeypatch.setattr(scheduler_service, "time", clock)
+    monkeypatch.setattr(service.worker.executor, "submit", lambda *args: future)
+    clock.install(monkeypatch)
 
-    mock_service.run_claimed_job("collector-job-123", {}, {})
-    mock_service._shutdown()
+    service.jobs.run_claimed_job("collector-job-123", {}, {})
+    service._shutdown()
 
     assert mock_bloodhound_api.app.state.collector_job_heartbeat_requests == [
         ("collector-job-123", b""),
@@ -3897,7 +4175,7 @@ def test_shutdown_keeps_heartbeating_until_managed_worker_finishes(
     assert mock_bloodhound_api.app.state.collector_job_end_requests == [
         {"job_id": "collector-job-123", "body": {"outcome": "succeeded"}}
     ]
-    assert mock_service.future is None
+    assert service.worker.future is None
 
 
 @pytest.mark.parametrize(
@@ -3905,8 +4183,14 @@ def test_shutdown_keeps_heartbeating_until_managed_worker_finishes(
 )
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_managed_shutdown_retries_completion_and_renews_claim(
-        mock_service, mock_bloodhound_api, monkeypatch, tmp_path, caplog, failure_phase
+    mock_managed_service,
+    mock_bloodhound_api,
+    monkeypatch,
+    tmp_path,
+    caplog,
+    failure_phase,
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -3916,16 +4200,15 @@ def test_managed_shutdown_retries_completion_and_renews_claim(
     result = Result(results={}, job_id=job_id, output_path=output, data_files=files)
     future = Future()
     future.set_result(result)
-    mock_service.managed = True
-    mock_service.job_running = mock_service.managed_job_id = job_id
-    mock_service.future = future
-    mock_service.interval = 300
-    mock_service.next_heartbeat_at = 300
+    service.worker.job_running = job_id
+    service.worker.future = future
+    service.interval = 300
+    service.jobs.next_heartbeat_at = 300
     clock = FakeClock()
-    monkeypatch.setattr(scheduler_service, "time", clock)
+    clock.install(monkeypatch)
     uploads = []
     ends = []
-    original_end = mock_service.client.end_managed_job
+    original_end = service.client.end_managed_job
 
     def upload(job, data):
         assert job == job_id
@@ -3944,17 +4227,17 @@ def test_managed_shutdown_retries_completion_and_renews_claim(
 
     def check_retry_state(now):
         assert now == 300  # Only one retry delay should be needed.
-        assert mock_service.future is future
-        assert mock_service.job_running == job_id
+        assert service.worker.future is future
+        assert service.worker.job_running == job_id
         assert result.uploaded_files == (2 if failure_phase == "success_report" else 1)
         assert output.exists()
         assert mock_bloodhound_api.app.state.collector_job_end_requests == []
 
     clock.on_sleep = check_retry_state
-    monkeypatch.setattr(mock_service.client, "upload_collector_job_data", upload)
-    monkeypatch.setattr(mock_service.client, "end_managed_job", end)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "end_managed_job", end)
 
-    mock_service._shutdown()
+    service._shutdown()
 
     expected_outcome = (
         ManagedJobOutcome.FAILED
@@ -3975,16 +4258,15 @@ def test_managed_shutdown_retries_completion_and_renews_claim(
         (job_id, b"")
     ]
     assert mock_bloodhound_api.app.state.job_ended is False
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
+    assert service.worker.future is service.worker.job_running is None
     assert not output.exists()
     assert "sensitive-response-body" not in caplog.text
 
 
 def test_managed_completion_fails_job_when_remaining_staged_file_disappears(
-        mock_service, monkeypatch, tmp_path
+    mock_managed_service, monkeypatch, tmp_path
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -3994,14 +4276,10 @@ def test_managed_completion_fails_job_when_remaining_staged_file_disappears(
     result = Result(results={}, job_id=job_id, output_path=output, data_files=files)
     future = Future()
     future.set_result(result)
-    mock_service.managed = True
-    mock_service.job_running = mock_service.managed_job_id = job_id
-    mock_service.future = future
+    service.worker.job_running = job_id
+    service.worker.future = future
     uploads = []
     ends = []
-    monkeypatch.setattr(scheduler_service, "time", FakeClock())
-    monkeypatch.setattr(mock_service, "_poll_management", lambda: False)
-    monkeypatch.setattr(mock_service, "_poll_managed_jobs", lambda: None)
 
     def upload(job, data):
         assert job == job_id
@@ -4012,11 +4290,11 @@ def test_managed_completion_fails_job_when_remaining_staged_file_disappears(
     def end(job, outcome, **kwargs):
         ends.append((job, outcome, kwargs))
 
-    monkeypatch.setattr(mock_service.client, "upload_collector_job_data", upload)
-    monkeypatch.setattr(mock_service.client, "end_managed_job", end)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "end_managed_job", end)
 
-    mock_service._poll()
-    mock_service._poll()
+    service._poll()
+    service._poll()
 
     assert uploads == [b"file-0"]
     assert len(ends) == 1, (
@@ -4024,16 +4302,15 @@ def test_managed_completion_fails_job_when_remaining_staged_file_disappears(
     )
     assert ends[0][:2] == (job_id, ManagedJobOutcome.FAILED)
     assert ends[0][2]["failure_message"]
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
+    assert service.worker.future is service.worker.job_running is None
     assert not output.exists()
 
 
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_managed_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
-        mock_service, monkeypatch, tmp_path
+    mock_managed_service, monkeypatch, tmp_path
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -4043,15 +4320,12 @@ def test_managed_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
     result = Result(results={}, job_id=job_id, output_path=output, data_files=files)
     future = Future()
     future.set_result(result)
-    mock_service.managed = True
-    mock_service.job_running = mock_service.managed_job_id = job_id
-    mock_service.future = future
-    mock_service.next_heartbeat_at = 300
+    service.worker.job_running = job_id
+    service.worker.future = future
+    service.jobs.next_heartbeat_at = 300
     clock = FakeClock()
     clock.now = 300
-    monkeypatch.setattr(scheduler_service, "time", clock)
-    monkeypatch.setattr(mock_service, "_poll_management", lambda: False)
-    monkeypatch.setattr(mock_service, "_poll_managed_jobs", lambda: None)
+    clock.install(monkeypatch)
     events = []
     ends = []
 
@@ -4067,24 +4341,22 @@ def test_managed_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
         events.append("heartbeat")
         raise BloodHoundHTTPError("claim lost", 404)
 
-    monkeypatch.setattr(mock_service.client, "upload_collector_job_data", upload)
-    monkeypatch.setattr(mock_service.client, "heartbeat_collector_job", lose_claim)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "heartbeat_collector_job", lose_claim)
     monkeypatch.setattr(
-        mock_service.client,
+        service.client,
         "end_managed_job",
         lambda *args, **kwargs: ends.append((args, kwargs)),
     )
 
-    mock_service._poll()
-    mock_service._poll()
+    service._poll()
+    service._poll()
 
     assert events == [b"file-0", b"file-1", "heartbeat"]
     assert result.uploaded_files == 1
     assert ends == []
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
-    assert mock_service.next_heartbeat_at is None
+    assert service.worker.future is service.worker.job_running is None
+    assert service.jobs.next_heartbeat_at is None
     assert not output.exists(), (
         "Claim loss must also remove partially uploaded staged data"
     )
@@ -4092,8 +4364,9 @@ def test_managed_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
 
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_managed_shutdown_retries_upload_across_multiple_heartbeat_intervals(
-        mock_service, mock_bloodhound_api, monkeypatch, tmp_path
+    mock_managed_service, mock_bloodhound_api, monkeypatch, tmp_path
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -4103,17 +4376,16 @@ def test_managed_shutdown_retries_upload_across_multiple_heartbeat_intervals(
     result = Result(results={}, job_id=job_id, output_path=output, data_files=files)
     future = Future()
     future.set_result(result)
-    mock_service.managed = True
-    mock_service.job_running = mock_service.managed_job_id = job_id
-    mock_service.future = future
-    mock_service.interval = 30
-    mock_service.next_heartbeat_at = 300
+    service.worker.job_running = job_id
+    service.worker.future = future
+    service.interval = 30
+    service.jobs.next_heartbeat_at = 300
     clock = FakeClock()
-    monkeypatch.setattr(scheduler_service, "time", clock)
+    clock.install(monkeypatch)
     uploads = []
     heartbeats = []
     retry_times = []
-    original_heartbeat = mock_service.client.heartbeat_collector_job
+    original_heartbeat = service.client.heartbeat_collector_job
 
     def upload(job, data):
         assert job == job_id
@@ -4129,17 +4401,17 @@ def test_managed_shutdown_retries_upload_across_multiple_heartbeat_intervals(
     def check_retry_state(now):
         assert now <= 930, "Shutdown should finish once the outage ends"
         retry_times.append(now)
-        assert mock_service.future is future
-        assert mock_service.job_running == job_id
+        assert service.worker.future is future
+        assert service.worker.job_running == job_id
         assert result.uploaded_files == 1
         assert output.exists()
         assert mock_bloodhound_api.app.state.collector_job_end_requests == []
 
     clock.on_sleep = check_retry_state
-    monkeypatch.setattr(mock_service.client, "upload_collector_job_data", upload)
-    monkeypatch.setattr(mock_service.client, "heartbeat_collector_job", heartbeat)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "heartbeat_collector_job", heartbeat)
 
-    mock_service._shutdown()
+    service._shutdown()
 
     assert retry_times == list(range(30, 931, 30))
     assert uploads == [(0, b"file-0")] + [(now, b"file-1") for now in range(0, 931, 30)]
@@ -4148,16 +4420,15 @@ def test_managed_shutdown_retries_upload_across_multiple_heartbeat_intervals(
         {"job_id": job_id, "body": {"outcome": "succeeded"}}
     ]
     assert result.uploaded_files == 2
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
+    assert service.worker.future is service.worker.job_running is None
     assert not output.exists()
 
 
 @pytest.mark.usefixtures("enabled_managed_heartbeats")
 def test_managed_shutdown_cleans_staged_output_when_heartbeat_loses_claim(
-        mock_service, mock_bloodhound_api, monkeypatch, tmp_path
+    mock_managed_service, mock_bloodhound_api, monkeypatch, tmp_path
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     data_file = tmp_path / "output" / "graph.json"
     data_file.parent.mkdir()
@@ -4171,11 +4442,10 @@ def test_managed_shutdown_cleans_staged_output_when_heartbeat_loses_claim(
             data_files=[data_file],
         )
     )
-    mock_service.managed = True
-    mock_service.job_running = mock_service.managed_job_id = job_id
-    mock_service.future = future
-    mock_service.next_heartbeat_at = 0
-    monkeypatch.setattr(scheduler_service, "time", FakeClock())
+    service.worker.job_running = job_id
+    service.worker.future = future
+    service.jobs.next_heartbeat_at = 0
+    FakeClock().install(monkeypatch)
 
     def lose_claim(job):
         assert job == job_id
@@ -4184,30 +4454,24 @@ def test_managed_shutdown_cleans_staged_output_when_heartbeat_loses_claim(
     def unexpected_upload(*args, **kwargs):
         raise AssertionError("A lost claim must not upload data")
 
-    monkeypatch.setattr(mock_service.client, "heartbeat_collector_job", lose_claim)
-    monkeypatch.setattr(
-        mock_service.client, "upload_collector_job_data", unexpected_upload
-    )
-    mock_service._shutdown()
+    monkeypatch.setattr(service.client, "heartbeat_collector_job", lose_claim)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", unexpected_upload)
+    service._shutdown()
 
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
+    assert service.worker.future is service.worker.job_running is None
     assert not data_file.parent.exists()
     assert mock_bloodhound_api.app.state.collector_job_end_requests == []
 
 
 @pytest.mark.parametrize("end_fails", [False, True])
 def test_unmanaged_shutdown_waits_for_worker_and_attempts_completion_once(
-        mock_service, mock_bloodhound_api, monkeypatch, end_fails
+    mock_service, mock_bloodhound_api, monkeypatch, end_fails
 ):
     future = Future()
-    mock_service.job_running = 123
-    mock_service.future = future
+    mock_service.worker.job_running = 123
+    mock_service.worker.future = future
     ends = []
-    checkins = []
     original_end = mock_service.client.end_job
-    original_checkin = mock_service._poll_running_job
 
     def finish_worker(now):
         assert now == mock_service.interval
@@ -4223,27 +4487,15 @@ def test_unmanaged_shutdown_waits_for_worker_and_attempts_completion_once(
             raise BloodHoundHTTPError("temporary failure", 500)
         return original_end(status, message)
 
-    def checkin():
-        checkins.append(clock.now)
-        original_checkin()
-
-    def unexpected_managed_completion():
-        raise AssertionError("Unmanaged jobs must retain their existing shutdown path")
-
     monkeypatch.setattr(mock_service.client, "end_job", end)
-    monkeypatch.setattr(mock_service, "_poll_running_job", checkin)
-    monkeypatch.setattr(
-        mock_service, "_finish_managed_job_on_shutdown", unexpected_managed_completion
-    )
     mock_service._shutdown()
 
     assert ends == [JobStatus.COMPLETE]
-    assert checkins == [0]
+    assert mock_bloodhound_api.app.state.jobs_current_requests == 1
     assert mock_bloodhound_api.app.state.job_ended is (not end_fails)
     assert mock_bloodhound_api.app.state.collector_job_heartbeat_requests == []
     assert mock_bloodhound_api.app.state.collector_job_end_requests == []
-    assert mock_service.future is None
-    assert mock_service.job_running is None
+    assert mock_service.worker.future is mock_service.worker.job_running is None
 
 
 @pytest.mark.parametrize(
@@ -4256,8 +4508,9 @@ def test_unmanaged_shutdown_waits_for_worker_and_attempts_completion_once(
     ],
 )
 def test_managed_completion_retries_remaining_uploads_before_ending(
-        mock_service, monkeypatch, tmp_path, upload_error
+    mock_managed_service, monkeypatch, tmp_path, upload_error
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -4267,10 +4520,12 @@ def test_managed_completion_retries_remaining_uploads_before_ending(
     result = Result(results={}, job_id=job_id, output_path=output, data_files=files)
     future = Future()
     future.set_result(result)
-    mock_service.managed = True
-    mock_service.job_running = job_id
-    mock_service.managed_job_id = job_id
-    mock_service.future = future
+    service.worker.job_running = job_id
+    service.worker.future = future
+    status = SchedulerStatus()
+    status.start()
+    status.reserve(job_id, "awaiting_upload")
+    service.jobs.status = status
     calls = []
 
     def upload(job, data):
@@ -4282,33 +4537,35 @@ def test_managed_completion_retries_remaining_uploads_before_ending(
     def end(job, outcome, **kwargs):
         calls.append((job, outcome))
 
-    monkeypatch.setattr(mock_service.client, "upload_collector_job_data", upload)
-    monkeypatch.setattr(mock_service.client, "end_managed_job", end)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "end_managed_job", end)
 
     with pytest.raises(type(upload_error)):
-        mock_service._handle_completed_job(future)
+        service.jobs._handle_completed_job(job_id)
     assert result.uploaded_files == 1
-    assert mock_service.future is future
-    assert mock_service.job_running == job_id
+    assert service.worker.future is future
+    assert service.worker.job_running == job_id
     assert output.exists()
+    assert status.snapshot()["jobs"][job_id]["state"] == "uploading"
 
-    mock_service._handle_completed_job(future)
+    service.jobs._handle_completed_job(job_id)
     assert calls == [
         b"file-0",
         b"file-1",
         b"file-1",
         (str(job_id), ManagedJobOutcome.SUCCEEDED),
     ]
-    assert mock_service.future is None
-    assert mock_service.job_running is None
+    assert service.worker.future is service.worker.job_running is None
     assert not output.exists()
+    assert status.snapshot()["available_slots"] == 1
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 415])
 @pytest.mark.parametrize("retry_end", [False, True])
 def test_permanent_upload_rejection_ends_failed_without_retrying_upload(
-        mock_service, monkeypatch, tmp_path, caplog, status, retry_end
+    mock_managed_service, monkeypatch, tmp_path, caplog, status, retry_end
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -4318,9 +4575,8 @@ def test_permanent_upload_rejection_ends_failed_without_retrying_upload(
     result = Result(results={}, job_id=job_id, output_path=output, data_files=files)
     future = Future()
     future.set_result(result)
-    mock_service.managed = True
-    mock_service.job_running = mock_service.managed_job_id = job_id
-    mock_service.future = future
+    service.worker.job_running = job_id
+    service.worker.future = future
     uploads = []
     ends = []
 
@@ -4334,17 +4590,17 @@ def test_permanent_upload_rejection_ends_failed_without_retrying_upload(
         if retry_end and len(ends) == 1:
             raise BloodHoundHTTPError("temporary error", 500)
 
-    monkeypatch.setattr(mock_service.client, "upload_collector_job_data", upload)
-    monkeypatch.setattr(mock_service.client, "end_managed_job", end)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "end_managed_job", end)
 
     if retry_end:
         with pytest.raises(BloodHoundHTTPError):
-            mock_service._handle_completed_job(future)
-        assert mock_service.future is future
-        assert mock_service.job_running == job_id
+            service.jobs._handle_completed_job(job_id)
+        assert service.worker.future is future
+        assert service.worker.job_running == job_id
         assert output.exists()
 
-    mock_service._handle_completed_job(future)
+    service.jobs._handle_completed_job(job_id)
 
     assert uploads == [(job_id, b"file-0"), (job_id, b"file-1")]
     assert ends == [
@@ -4355,16 +4611,15 @@ def test_permanent_upload_rejection_ends_failed_without_retrying_upload(
         )
     ] * (2 if retry_end else 1)
     assert "sensitive-response-body" not in caplog.text
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
+    assert service.worker.future is service.worker.job_running is None
     assert not output.exists()
 
 
 @pytest.mark.parametrize("status", [404, 409])
 def test_upload_for_missing_or_stopped_job_aborts_without_reporting_outcome(
-        mock_service, monkeypatch, tmp_path, caplog, status
+    mock_managed_service, monkeypatch, tmp_path, caplog, status
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -4374,9 +4629,13 @@ def test_upload_for_missing_or_stopped_job_aborts_without_reporting_outcome(
     future.set_result(
         Result(results={}, job_id=job_id, output_path=output, data_files=[data_file])
     )
-    mock_service.managed = True
-    mock_service.job_running = mock_service.managed_job_id = job_id
-    mock_service.future = future
+    service.worker.job_running = job_id
+    service.worker.future = future
+    service.jobs.next_heartbeat_at = 30
+    scheduler_status = SchedulerStatus()
+    scheduler_status.start()
+    scheduler_status.reserve(job_id, "awaiting_upload")
+    service.jobs.status = scheduler_status
 
     def upload(job, data):
         raise BloodHoundHTTPError("sensitive-response-body", status)
@@ -4384,21 +4643,22 @@ def test_upload_for_missing_or_stopped_job_aborts_without_reporting_outcome(
     def unexpected_end(*args, **kwargs):
         raise AssertionError("A missing or stopped job must not receive an outcome")
 
-    monkeypatch.setattr(mock_service.client, "upload_collector_job_data", upload)
-    monkeypatch.setattr(mock_service.client, "end_managed_job", unexpected_end)
-    mock_service._handle_completed_job(future)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "end_managed_job", unexpected_end)
+    service.jobs._handle_completed_job(job_id)
 
-    assert mock_service.future is None
-    assert mock_service.job_running is None
-    assert mock_service.managed_job_id is None
-    assert mock_service.next_heartbeat_at is None
+    assert service.worker.future is service.worker.job_running is None
+    assert service.jobs.next_heartbeat_at is None
+    assert scheduler_status.snapshot()["jobs"] == {}
+    assert scheduler_status.snapshot()["available_slots"] == 1
     assert not output.exists()
     assert "sensitive-response-body" not in caplog.text
 
 
 def test_managed_end_retry_does_not_upload_accepted_files_again(
-        mock_service, monkeypatch, tmp_path
+    mock_managed_service, monkeypatch, tmp_path
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -4409,47 +4669,54 @@ def test_managed_end_retry_does_not_upload_accepted_files_again(
     )
     future = Future()
     future.set_result(result)
-    mock_service.managed = True
-    mock_service.job_running = job_id
-    mock_service.managed_job_id = job_id
-    mock_service.future = future
+    service.worker.job_running = job_id
+    service.worker.future = future
+    status = SchedulerStatus()
+    status.start()
+    status.reserve(job_id, "awaiting_upload")
+    service.jobs.status = status
     uploads = []
     ends = []
     monkeypatch.setattr(
-        mock_service.client,
+        service.client,
         "upload_collector_job_data",
         lambda job, data: uploads.append(data.read()),
     )
 
+    snapshots = []
+
     def end(job, outcome, **kwargs):
+        snapshots.append(status.snapshot())
         ends.append((job, outcome))
         if len(ends) == 1:
             raise BloodHoundHTTPError("temporary error", 500)
 
-    monkeypatch.setattr(mock_service.client, "end_managed_job", end)
+    monkeypatch.setattr(service.client, "end_managed_job", end)
     with pytest.raises(BloodHoundHTTPError):
-        mock_service._handle_completed_job(future)
+        service.jobs._handle_completed_job(job_id)
     assert output.exists()
-    assert mock_service.future is future
-    mock_service._handle_completed_job(future)
+    assert service.worker.future is future
+    service.jobs._handle_completed_job(job_id)
     assert uploads == [b"graph"]
     assert ends == [(str(job_id), ManagedJobOutcome.SUCCEEDED)] * 2
+    assert snapshots[0] == snapshots[1]
+    assert snapshots[0]["jobs"][job_id]["state"] == "finalizing"
+    assert status.snapshot()["available_slots"] == 1
     assert not output.exists()
 
 
 def test_managed_collection_failure_ends_failed_without_upload(
-        mock_service, monkeypatch
+    mock_managed_service, monkeypatch
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     future = Future()
     future.set_exception(ExtensionNotFoundError("missing collector"))
-    mock_service.managed = True
-    mock_service.job_running = job_id
-    mock_service.managed_job_id = job_id
-    mock_service.future = future
+    service.worker.job_running = job_id
+    service.worker.future = future
     ends = []
     monkeypatch.setattr(
-        mock_service.client,
+        service.client,
         "end_managed_job",
         lambda *args, **kwargs: ends.append((args, kwargs)),
     )
@@ -4457,20 +4724,18 @@ def test_managed_collection_failure_ends_failed_without_upload(
     def unexpected_upload(*args, **kwargs):
         raise AssertionError("Failed collections must not upload")
 
-    monkeypatch.setattr(
-        mock_service.client, "upload_collector_job_data", unexpected_upload
-    )
-    mock_service._handle_completed_job(future)
+    monkeypatch.setattr(service.client, "upload_collector_job_data", unexpected_upload)
+    service.jobs._handle_completed_job(job_id)
     assert ends[0][0] == (str(job_id), ManagedJobOutcome.FAILED)
     assert ends[0][1]["failure_message"] == "Collector 'openhound-sample' not found"
-    assert mock_service.future is None
-    assert mock_service.job_running is None
+    assert service.worker.future is service.worker.job_running is None
 
 
 @pytest.mark.parametrize("saved_runs", [False, True])
 def test_managed_collection_stages_then_uploads_before_job_end(
-        mock_service, mock_bloodhound_api, monkeypatch, tmp_path, saved_runs
+    mock_managed_service, mock_bloodhound_api, monkeypatch, tmp_path, saved_runs
 ):
+    service = mock_managed_service
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / ".dlt"))
     monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__NODE_COUNT", "3")
@@ -4478,7 +4743,7 @@ def test_managed_collection_stages_then_uploads_before_job_end(
     if saved_runs:
         monkeypatch.setenv("OPENHOUND__RUNS_DIRECTORY", str(tmp_path / "runs"))
     monkeypatch.setattr(
-        scheduler_service.dataflow,
+        scheduler_worker.dataflow,
         "Path",
         lambda value: tmp_path if value == "/tmp/openhound" else Path(value),
     )
@@ -4491,11 +4756,9 @@ def test_managed_collection_stages_then_uploads_before_job_end(
 
     future = Future()
     future.set_result(result)
-    mock_service.managed = True
-    mock_service.job_running = job_id
-    mock_service.managed_job_id = job_id
-    mock_service.future = future
-    mock_service._handle_completed_job(future)
+    service.worker.job_running = job_id
+    service.worker.future = future
+    service.jobs._handle_completed_job(job_id)
 
     state = mock_bloodhound_api.app.state
     assert state.managed_ingest_requests == [str(job_id)] * len(result.data_files)
@@ -4517,11 +4780,11 @@ def test_failed_managed_conversion_cleans_up_staged_files(monkeypatch, tmp_path)
     output = tmp_path / "output"
     output.mkdir()
     monkeypatch.setattr(
-        scheduler_service.tempfile, "mkdtemp", lambda **kwargs: str(output)
+        scheduler_worker.tempfile, "mkdtemp", lambda **kwargs: str(output)
     )
     collector = SimpleNamespace(name="example", package_version="1", metadata=None)
     monkeypatch.setattr(
-        scheduler_service.CollectorManager,
+        scheduler_worker.CollectorManager,
         "from_entrypoint",
         lambda: SimpleNamespace(collectors=[collector]),
     )
@@ -4530,7 +4793,7 @@ def test_failed_managed_conversion_cleans_up_staged_files(monkeypatch, tmp_path)
         (output_path / "partial.json").write_text("partial")
         raise RuntimeError("conversion failed")
 
-    monkeypatch.setattr(scheduler_service.dataflow, "pipeline", fail)
+    monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", fail)
     with pytest.raises(ManagedConfigurationError, match="check worker logs"):
         _subprocess_collect(
             "example", "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d", managed=True
@@ -4539,8 +4802,9 @@ def test_failed_managed_conversion_cleans_up_staged_files(monkeypatch, tmp_path)
 
 
 def test_managed_completion_streams_graph_to_api_before_ending(
-        mock_service, mock_bloodhound_api, tmp_path
+    mock_managed_service, mock_bloodhound_api, tmp_path
 ):
+    service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     output = tmp_path / "output"
     output.mkdir()
@@ -4557,12 +4821,10 @@ def test_managed_completion_streams_graph_to_api_before_ending(
     future.set_result(
         Result(results={}, job_id=job_id, output_path=output, data_files=[data_file])
     )
-    mock_service.managed = True
-    mock_service.job_running = job_id
-    mock_service.managed_job_id = job_id
-    mock_service.future = future
+    service.worker.job_running = job_id
+    service.worker.future = future
 
-    mock_service._handle_completed_job(future)
+    service.jobs._handle_completed_job(job_id)
 
     state = mock_bloodhound_api.app.state
     assert state.managed_ingest_requests == [str(job_id)]
