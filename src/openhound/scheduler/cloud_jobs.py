@@ -14,7 +14,7 @@ from openhound.core.clients.bloodhound_enterprise import (
     BloodHoundEnterprise,
     CloudCollectorJobOutcome,
 )
-from openhound.core.clients.models.jobs import CloudCollectorJob
+from openhound.core.clients.models.jobs import CollectorJob
 from openhound.scheduler.configuration import CloudConfigurationError, JobEnvironment
 from openhound.scheduler.credentials import (
     CredentialPreparationError,
@@ -47,7 +47,7 @@ class PreparedCloudJob:
     Keep credentials in the in-memory worker handoff; never persist or log them.
     """
 
-    job: CloudCollectorJob = field(repr=False)
+    job: CollectorJob = field(repr=False)
     credentials: dict[str, Any] = field(repr=False)
     environment: JobEnvironment = field(default_factory=dict, repr=False)
 
@@ -150,7 +150,7 @@ class CloudJobs:
             return max(0, min(interval, self._drain_deadline - time.monotonic()))
         return None
 
-    def check_cloud_collector_jobs(self) -> CloudCollectorJob | None:
+    def check_cloud_collector_jobs(self) -> CollectorJob | None:
         """Return the first available job from the Cloud Collection queue."""
         logger.info("Checking for new Cloud Collection jobs in BloodHound Enterprise.")
         collector_name = self.worker.collector_name
@@ -170,7 +170,7 @@ class CloudJobs:
             self.status.release(job_id)
 
     def _load_cloud_credentials(
-        self, job: CloudCollectorJob
+        self, job: CollectorJob
     ) -> tuple[dict[str, Any], JobEnvironment]:
         """Retrieve and validate credentials, exposing only a safe failure message."""
         logger.debug(
@@ -194,7 +194,7 @@ class CloudJobs:
                 "Credential secret retrieval failed",
             ) from None
 
-    def _validate_cloud_claim(self, job: CloudCollectorJob, job_id: str) -> None:
+    def _validate_cloud_claim(self, job: CollectorJob, job_id: str) -> None:
         """Check the job identity and lease confirmed by BHE's claim response."""
 
         # The authenticated claim endpoint confirms the holder. Reclaiming does

@@ -38,8 +38,8 @@ from openhound.core.clients.bloodhound_enterprise import (
     JobStatus,
 )
 from openhound.core.clients.models.jobs import (
-    CloudCollectorJob,
-    CloudCollectorJobsAvailable,
+    CollectorJob,
+    CollectorJobsAvailable,
     ManagementOperation,
     ManagementOperationStatus,
     ManagementOperationType,
@@ -910,7 +910,7 @@ def test_collector_job_queue_response_parses_contract_fields(
     assert response.count == 2
     assert response.skip == 0
     assert response.limit == 2
-    assert job == CloudCollectorJob.model_validate(payload["data"]["jobs"][0])
+    assert job == CollectorJob.model_validate(payload["data"]["jobs"][0])
     assert job.id == UUID("11111111-1111-1111-1111-111111111111")
     assert job.job_schedule_id is None
     assert job.job_profile_id is None
@@ -966,7 +966,7 @@ def test_collector_job_queue_response_rejects_invalid_uuids(field):
     payload["data"]["jobs"][1][field] = "not-a-uuid"
 
     with pytest.raises(ValueError):
-        CloudCollectorJobsAvailable.model_validate(payload)
+        CollectorJobsAvailable.model_validate(payload)
 
 
 @pytest.mark.parametrize(
@@ -978,7 +978,7 @@ def test_collector_job_queue_response_requires_nullable_uuid_fields(field):
     del payload["data"]["jobs"][0][field]
 
     with pytest.raises(ValueError):
-        CloudCollectorJobsAvailable.model_validate(payload)
+        CollectorJobsAvailable.model_validate(payload)
 
 
 @pytest.mark.parametrize("operation", ["available", "claim"])
@@ -1707,7 +1707,7 @@ def test_claim_request_is_bodyless_and_parses_data_job(
     job_id = mock_bloodhound_api.app.state.collector_job_claim_response["id"]
     claimed = managed_service.client.claim_cloud_collector_job(job_id)
 
-    assert claimed == CloudCollectorJob.model_validate(
+    assert claimed == CollectorJob.model_validate(
         mock_bloodhound_api.app.state.collector_job_claim_response
     )
     assert claimed.id == UUID(job_id)

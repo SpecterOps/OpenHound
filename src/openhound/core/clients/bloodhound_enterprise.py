@@ -19,8 +19,8 @@ from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound import BloodHound, BloodHoundHTTPError
 from openhound.core.clients.models.jobs import (
     ArtifactUploadSession,
-    CloudCollectorJob,
-    CloudCollectorJobsAvailable,
+    CollectorJob,
+    CollectorJobsAvailable,
     JobsAvailable,
     JobsCurrent,
     JobsEnd,
@@ -150,9 +150,7 @@ class BloodHoundEnterprise(BloodHound):
         return JobsEnd.model_validate(response.json())
 
     # Cloud Collection queue
-    def available_cloud_collector_jobs(
-        self, job_key: str
-    ) -> CloudCollectorJobsAvailable:
+    def available_cloud_collector_jobs(self, job_key: str) -> CollectorJobsAvailable:
         """Fetch at most one job, ordered by priority and then creation time."""
         encoded_job_key = quote(f"eq:{job_key}", safe="")
         path = (
@@ -179,11 +177,11 @@ class BloodHoundEnterprise(BloodHound):
             )
             raise _safe_cloud_collection_request_error(error) from None
         try:
-            return CloudCollectorJobsAvailable.model_validate(response.json())
+            return CollectorJobsAvailable.model_validate(response.json())
         except (ValueError, TypeError, KeyError):
             raise RuntimeError("Invalid Cloud Collection queue response") from None
 
-    def claim_cloud_collector_job(self, job_id: str) -> CloudCollectorJob:
+    def claim_cloud_collector_job(self, job_id: str) -> CollectorJob:
         """Claim a job, retrying transient request failures."""
         path = f"/api/v2/collie-job-queue/{job_id}/claim"
         for attempt in range(1, CLOUD_JOB_CLAIM_MAX_ATTEMPTS + 1):
@@ -220,7 +218,7 @@ class BloodHoundEnterprise(BloodHound):
                 time.sleep(CLOUD_JOB_CLAIM_RETRY_DELAY_SECONDS)
                 continue
             try:
-                return CloudCollectorJob.model_validate(response.json()["data"]["job"])
+                return CollectorJob.model_validate(response.json()["data"]["job"])
             except (ValueError, TypeError, KeyError):
                 raise RuntimeError("Invalid Cloud Collection claim response") from None
 
