@@ -242,6 +242,31 @@ class BloodHoundEnterprise(BloodHound):
         return JobsEnd.model_validate(response.json())
 
     # Cloud Collection queue
+    def current_cloud_collector_job(
+        self, *, before_attempt: Callable[[], None] | None = None
+    ) -> CollectorJob | None:
+        """Return the authenticated collector's current claim, or None on 404."""
+        try:
+            response = self.request(
+                method="GET",
+                path="/api/v2/collie-job-queue/current",
+                timeout=(
+                    CLOUD_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS,
+                    CLOUD_JOB_AVAILABLE_READ_TIMEOUT_SECONDS,
+                ),
+                before_attempt=before_attempt,
+            )
+        except (BloodHoundHTTPError, requests.RequestException) as error:
+            if isinstance(error, BloodHoundHTTPError) and error.code == 404:
+                return None
+            raise _safe_cloud_collection_request_error(error) from None
+        try:
+            return CollectorJob.model_validate(response.json()["data"]["job"])
+        except (ValueError, TypeError, KeyError):
+            raise RuntimeError(
+                "Invalid current Cloud Collection job response"
+            ) from None
+
     def available_cloud_collector_jobs(
         self, job_key: str, *, before_attempt: Callable[[], None] | None = None
     ) -> CollectorJobsAvailable:

@@ -185,6 +185,12 @@ def mock_bloodhound_api():
             }
         return app.state.collector_job_queue_response
 
+    @app.get("/api/v2/collie-job-queue/current")
+    async def current_cloud_collector_job():
+        if app.state.collector_job_active_id is None:
+            return Response(status_code=404)
+        return {"data": {"job": app.state.collector_job_claim_response}}
+
     @app.post("/api/v2/jobs/start")
     async def start_job(body: dict):
         app.state.job_started = True
@@ -231,6 +237,8 @@ def mock_bloodhound_api():
             if app.state.collector_job_end_statuses
             else 200
         )
+        if status == 200 and app.state.collector_job_active_id == job_id:
+            app.state.collector_job_active_id = None
         return Response(
             "raw-provider-secret" if status != 200 else "", status_code=status
         )
@@ -730,6 +738,55 @@ def test_available_collector_jobs_uses_bounded_timeouts(mock_service, monkeypatc
         bloodhound_enterprise.CLOUD_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS,
         bloodhound_enterprise.CLOUD_JOB_AVAILABLE_READ_TIMEOUT_SECONDS,
     )
+
+
+@pytest.mark.parametrize("status", ["claimed", "running"])
+def test_discovery_waits_for_an_existing_claim_to_clear(
+    mock_managed_service, mock_bloodhound_api, monkeypatch, caplog, status
+):
+    state = mock_bloodhound_api.app.state
+    claim = state.collector_job_claim_response
+    job_id = claim["id"]
+    claim.update(status=status, claim_expires_at="2001-01-01T00:00:00Z")
+    state.collector_job_active_id = job_id
+    calls = []
+    send = requests.request
+
+    def record(method, url, **kwargs):
+        calls.append((method, urlsplit(url).path.rsplit("/", 1)[-1]))
+        return send(method, url, **kwargs)
+
+    monkeypatch.setattr(requests, "request", record)
+    mock_managed_service._poll()
+    assert calls == [("GET", "current")]
+    assert f"DELETE /api/v2/collie-job-queue/{job_id}" in caplog.text
+    state.collector_job_active_id = None
+    calls.clear()
+    mock_managed_service._poll()
+    assert calls == [("GET", "current"), ("GET", "available")]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        SimpleNamespace(status_code=503, text=""),
+        SimpleNamespace(status_code=200, json=lambda: {"data": {}}),
+    ],
+    ids=["unavailable", "malformed"],
+)
+def test_failed_current_lookup_is_retried_before_discovery(
+    mock_managed_service, monkeypatch, response
+):
+    calls = []
+
+    def request(method, url, **kwargs):
+        calls.append((method, urlsplit(url).path))
+        return response
+
+    monkeypatch.setattr(requests, "request", request)
+    mock_managed_service._poll()
+    mock_managed_service._poll()
+    assert calls == [("GET", "/api/v2/collie-job-queue/current")] * 2
 
 
 def test_client_update_uses_unknown_when_hostname_lookup_fails(

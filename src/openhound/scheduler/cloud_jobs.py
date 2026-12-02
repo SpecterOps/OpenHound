@@ -172,6 +172,18 @@ class CloudJobs:
 
     def check_cloud_collector_jobs(self) -> CollectorJob | None:
         """Return the first available job from the Cloud Collection queue."""
+        current = self.client.current_cloud_collector_job(
+            before_attempt=self._check_discovery
+        )
+        if current is not None:
+            logger.warning(
+                "Cloud Collection discovery blocked by existing claim %s. "
+                "If the collector holding it and its uploads have stopped, "
+                "an operator can cancel with DELETE /api/v2/collie-job-queue/%s.",
+                current.id,
+                current.id,
+            )
+            return None
         logger.info("Checking for new Cloud Collection jobs in BloodHound Enterprise.")
         collector_name = self.worker.collector_name
         available_jobs = self.client.available_cloud_collector_jobs(

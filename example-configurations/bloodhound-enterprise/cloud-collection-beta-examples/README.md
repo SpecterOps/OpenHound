@@ -34,3 +34,12 @@ beta does not support customer-provided AWS files on the collector host.
 **The example may become outdated as OH-AWS changes.** Check the
 [AWS authentication documentation](https://github.com/SpecterOps/openhound-aws/blob/main/docs/authentication.md)
 for the deployed extension version.
+
+### If discovery is blocked by an existing claim
+
+OpenHound logs the job ID and waits for the claim to clear. Let a running
+collector finish. BHE stage/v9.11.0 does not expire active claims. If the job
+is stranded, confirm that the collector holding it and its uploads have exited
+and keep new starts paused while an operator cancels the still-active job with
+`DELETE /api/v2/collie-job-queue/{job_id}`. Cancellation is terminal; enqueue
+a new job if the collection is still needed.
