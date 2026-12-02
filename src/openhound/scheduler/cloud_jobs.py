@@ -72,6 +72,7 @@ class PendingCloudEnd:
     retry_at: float = 0
     retry_delay: float = 30
     failed_batches: int = 0
+    failure_stage: str = "running the worker"
 
 
 class CloudJobs:
@@ -331,7 +332,11 @@ class CloudJobs:
         # Retain the unresolved ID if reporting exhausts its retries. On the next
         # poll retry end, rather than claiming or retrieving another job.
         self._pending_cloud_failure = job_id
-        self._end_job(job_id, self._pending_cloud_failure_summary)
+        self._end_job(
+            job_id,
+            self._pending_cloud_failure_summary,
+            failure_stage="preparing credentials",
+        )
         self._pending_cloud_failure = None
         if self.status is not None:
             self.status.release(job_id)
@@ -413,7 +418,9 @@ class CloudJobs:
         try:
             self.worker.start(
                 job_id,
-                report_failure=partial(self._finish_job, job_id),
+                report_failure=partial(
+                    self._finish_job, job_id, failure_stage="starting the worker"
+                ),
                 params=params,
                 secrets=secrets,
                 cloud_collection=True,
@@ -490,7 +497,15 @@ class CloudJobs:
                 return
             failure = self._upload_failure
         self.worker.release(result)
-        self._finish_job(job_id, failure)
+        self._finish_job(
+            job_id,
+            failure,
+            failure_stage=(
+                "uploading collection data"
+                if self._upload_failure is not None
+                else "running the worker"
+            ),
+        )
 
     def _deliver_result(self, job_id: str, result: Result) -> bool:
         """Return True when delivery is settled and the job can proceed to /end."""
@@ -622,15 +637,27 @@ class CloudJobs:
             if heartbeat is not None:
                 await heartbeat
 
-    def _finish_job(self, job_id: str, failure: str | None) -> None:
-        self._pending_end = PendingCloudEnd(job_id, failure)
+    def _finish_job(
+        self,
+        job_id: str,
+        failure: str | None,
+        *,
+        failure_stage: str = "running the worker",
+    ) -> None:
+        self._pending_end = PendingCloudEnd(
+            job_id, failure, failure_stage=failure_stage
+        )
         self._report_pending_end(self._pending_end)
 
     def _report_pending_end(self, pending: PendingCloudEnd) -> None:
         if time.monotonic() < pending.retry_at:
             return
         try:
-            self._end_job(pending.job_id, pending.failure_message)
+            self._end_job(
+                pending.job_id,
+                pending.failure_message,
+                failure_stage=pending.failure_stage,
+            )
         except CloudClaimLost:
             logger.info(
                 "Cloud Collection job %s claim lost during finalization.",
@@ -649,7 +676,13 @@ class CloudJobs:
             )
         self._clear_active_job(pending.job_id)
 
-    def _end_job(self, job_id: str, failure_message: str | None) -> None:
+    def _end_job(
+        self,
+        job_id: str,
+        failure_message: str | None,
+        *,
+        failure_stage: str = "running the worker",
+    ) -> None:
         if self.status is not None:
             self.status.transition(job_id, "finalizing")
         outcome = (
@@ -665,12 +698,18 @@ class CloudJobs:
             dispatch=partial(self._send_end_request, job_id),
         )
         self.next_heartbeat_at = None
-        if acknowledged and self.status is not None and failure_message is None:
+        if acknowledged and self.status is not None:
             self.status.emit(
-                "CollectionSucceeded",
+                "CollectionSucceeded"
+                if failure_message is None
+                else "CollectionFailed",
                 job_id=job_id,
                 extension=self.worker.collector_name,
-                note="Collection completed",
+                note=(
+                    "Collection completed"
+                    if failure_message is None
+                    else f"Collection failed while {failure_stage}"
+                ),
             )
 
     def _send_end_request(
