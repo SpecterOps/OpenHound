@@ -261,7 +261,7 @@ class CollectionWorker:
                 self._phase_queue = manager.Queue()
                 self._phase_listener = Thread(
                     target=receive_worker_phases,
-                    args=(self._phase_queue, status),
+                    args=(self._phase_queue, status, collector_name),
                     name="openhound-worker-phases",
                     daemon=True,
                 )
@@ -306,7 +306,7 @@ class CollectionWorker:
         options: dict[str, Any] = {}
         if attempt is not None and self.status is not None:
             options["on_phase"] = partial(
-                report_worker_phase, self._phase_queue, attempt
+                report_worker_phase, self._phase_queue, attempt, job_id=str(job_id)
             )
         try:
             if cloud_collection:
