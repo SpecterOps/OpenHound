@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import uvicorn
 
+from openhound.scheduler.events import SchedulerEvents
+
 logger = logging.getLogger(__name__)
 STATUS_PORT = 8081
 WORKER_PHASES = ("collecting", "preprocessing", "converting")
@@ -37,6 +39,7 @@ class SchedulerStatus:
     def __init__(self) -> None:
         self.instance_id = str(uuid4())
         self.draining = False
+        self.events: SchedulerEvents | None = None
         self._started = False
         self._job: ActiveJob | None = None
         self._lock = Lock()
@@ -54,6 +57,10 @@ class SchedulerStatus:
     def start(self) -> None:
         with self._lock:
             self._started = True
+
+    def emit(self, reason: str, **details: Any) -> None:
+        if self.events is not None:
+            self.events.emit(reason, **details)
 
     def reserve(self, job_id: str, state: str) -> str | None:
         with self._lock:
