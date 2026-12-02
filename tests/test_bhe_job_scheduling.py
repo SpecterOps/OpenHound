@@ -4,6 +4,8 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
+import sys
 import time
 import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -23,7 +25,6 @@ from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
-
 from openhound.core.clients import bloodhound, bloodhound_enterprise
 from openhound.core.clients.aws_secrets_manager import (
     AWSSecretsManager,
@@ -61,10 +62,10 @@ from openhound.scheduler.worker import (
 
 TEST_DATA_DIR = Path(__file__).parent / "test_data" / "api" / "jobs"
 MANAGEMENT_DATA_DIR = Path(__file__).parent / "test_data" / "api" / "management"
-CLAIMED_PARAMS = {"sources": {"source": {"random": {"node_count": 4}}}}
+CLAIMED_PARAMS = {"sources": {"source": {"sample": {"node_count": 4}}}}
 COLLECTOR_SECRETS = {
     "sources": {
-        "source": {"random": {"credentials": {"token": "private-credential-value"}}}
+        "source": {"sample": {"credentials": {"token": "private-credential-value"}}}
     }
 }
 
@@ -297,7 +298,7 @@ def mock_bloodhound_api():
             "data": {
                 "artifact_id": "artifact-123",
                 "client_id": "client-123",
-                "storage_key": "client-123--openhound-faker_support_bundle_2026-01-01_00-00-00.zip",
+                "storage_key": "client-123--openhound-sample_support_bundle_2026-01-01_00-00-00.zip",
                 "status": "pending",
                 "part_size": body["part_size"],
                 "part_count": body["part_count"],
@@ -405,7 +406,7 @@ def make_service(mock_bloodhound_api, monkeypatch, request):
             bhe_uri="http://localhost:8000",
             token_key="test-key",
             token_id="test-id",
-            collector_name="openhound-faker",
+            collector_name="openhound-sample",
             managed=managed,
             status=status,
         )
@@ -585,7 +586,7 @@ def test_available_collector_jobs_uses_bounded_timeouts(mock_service, monkeypatc
 
     monkeypatch.setattr(mock_service.client, "request", capture_request)
 
-    mock_service.client.available_collector_jobs("openhound-faker")
+    mock_service.client.available_collector_jobs("openhound-sample")
 
     assert captured["timeout"] == (
         bloodhound_enterprise.MANAGED_COLLECTOR_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS,
@@ -889,7 +890,7 @@ def test_managed_collector_job_check_requests_first_queue_job(
     assert mock_bloodhound_api.app.state.collector_job_queue_requests == [
         {
             "limit": "1",
-            "job_key": "eq:openhound-faker",
+            "job_key": "eq:openhound-sample",
             "sort_by": ["-priority", "created_at"],
         }
     ]
@@ -902,7 +903,7 @@ def test_collector_job_queue_response_parses_contract_fields(
     payload = load_json("collector_jobs_available_with_jobs.json")
     mock_bloodhound_api.app.state.collector_job_queue_response = payload
 
-    response = mock_service.client.available_collector_jobs("openhound-faker")
+    response = mock_service.client.available_collector_jobs("openhound-sample")
     job = response.data.jobs[0]
 
     assert response.count == 2
@@ -914,12 +915,12 @@ def test_collector_job_queue_response_parses_contract_fields(
     assert job.job_profile_id is None
     assert job.job_type_id == 7
     assert isinstance(job.job_type_id, int)
-    assert job.job_key == "openhound-faker"
+    assert job.job_key == "openhound-sample"
     assert job.version == "v2"
     assert job.params == {
         "sources": {
             "source": {
-                "random": {
+                "sample": {
                     "domains": ["example.com", "example.org"],
                     "include_deleted": False,
                     "nested": {"depth": 2},
@@ -998,7 +999,7 @@ def test_managed_queue_clients_reject_invalid_associations(
         with pytest.raises(
             RuntimeError, match="^Invalid managed collector queue response$"
         ):
-            mock_service.client.available_collector_jobs("openhound-faker")
+            mock_service.client.available_collector_jobs("openhound-sample")
         assert len(state.collector_job_queue_requests) == 1
     else:
         with pytest.raises(
@@ -1054,7 +1055,7 @@ def test_poll_starts_new_job(mock_service, mock_bloodhound_api, monkeypatch):
     assert mock_service.worker.job_running == 123
     assert isinstance(mock_service.worker.job_running, int)
     assert mock_service.worker.future is submitted
-    assert submitted_args[0][1:] == ("openhound-faker", 123, None, None)
+    assert submitted_args[0][1:] == ("openhound-sample", 123, None, None)
     assert isinstance(submitted_args[0][2], int)
     assert mock_bloodhound_api.app.state.job_started is True
     assert mock_bloodhound_api.app.state.start_payload == {"id": 123}
@@ -1094,7 +1095,7 @@ def test_poll_handles_completed_job(mock_service, mock_bloodhound_api):
     assert mock_bloodhound_api.app.state.job_ended is True
     assert mock_bloodhound_api.app.state.end_payload == {
         "status": JobStatus.COMPLETE.value,
-        "message": "Collector 'openhound-faker' completed successfully",
+        "message": "Collector 'openhound-sample' completed successfully",
     }
 
 
@@ -1113,7 +1114,7 @@ def test_poll_missing_extension(mock_service, mock_bloodhound_api):
     assert mock_bloodhound_api.app.state.job_ended is True
     assert mock_bloodhound_api.app.state.end_payload == {
         "status": JobStatus.FAILED.value,
-        "message": "Collector 'openhound-faker' not found",
+        "message": "Collector 'openhound-sample' not found",
     }
 
 
@@ -1134,7 +1135,7 @@ def test_poll_recovers_from_broken_process_pool(mock_service, mock_bloodhound_ap
     assert mock_bloodhound_api.app.state.job_ended is True
     assert mock_bloodhound_api.app.state.end_payload == {
         "status": JobStatus.FAILED.value,
-        "message": "Collection worker for 'openhound-faker' was terminated abruptly",
+        "message": "Collection worker for 'openhound-sample' was terminated abruptly",
     }
 
 
@@ -1158,7 +1159,7 @@ def test_start_job_recovers_when_submit_raises_broken_pool(
     assert mock_bloodhound_api.app.state.job_ended is True
     assert mock_bloodhound_api.app.state.end_payload == {
         "status": JobStatus.FAILED.value,
-        "message": "Failed to start collector 'openhound-faker': worker pool was broken",
+        "message": "Failed to start collector 'openhound-sample': worker pool was broken",
     }
 
 
@@ -1221,7 +1222,7 @@ def test_checkin_swallows_exception(mock_service, monkeypatch):
 def test_scheduler_ingest_opengraph(
     mock_service, mock_bloodhound_api, monkeypatch, tmp_path
 ):
-    """Run the DLT pipeline with the openhound-faker collector + check the amount of ingested nodes + edges"""
+    """Run the DLT pipeline with the openhound-sample collector + check the amount of ingested nodes + edges"""
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / ".dlt"))
     monkeypatch.setattr(
         scheduler_worker.dataflow,
@@ -1233,12 +1234,14 @@ def test_scheduler_ingest_opengraph(
     )
     monkeypatch.setenv("DESTINATION__BLOODHOUNDENTERPRISE__TOKEN_KEY", "test-key")
     monkeypatch.setenv("DESTINATION__BLOODHOUNDENTERPRISE__TOKEN_ID", "test-id")
+    monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__NODE_COUNT", "3")
+    monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__SOFTWARE_PER_COMPUTER", "2")
 
-    result = _subprocess_collect("faker", 123)
+    result = _subprocess_collect("sample", 123)
 
     assert result.job_id == 123
-    assert mock_bloodhound_api.app.state.ingested_nodes == 1000
-    assert mock_bloodhound_api.app.state.ingested_edges == 10000
+    assert mock_bloodhound_api.app.state.ingested_nodes == 13
+    assert mock_bloodhound_api.app.state.ingested_edges == 15
     assert all(
         "traversable" not in properties
         for properties in mock_bloodhound_api.app.state.ingested_edge_properties
@@ -2444,7 +2447,7 @@ def test_managed_poll_starts_claimed_job_and_tracks_worker(
     assert submitted == [
         (
             _subprocess_collect,
-            "openhound-faker",
+            "openhound-sample",
             job_id,
             CLAIMED_PARAMS,
             COLLECTOR_SECRETS,
@@ -2483,7 +2486,7 @@ def test_scheduler_modes_run_the_same_collection_worker(
         status.start()
 
     collector = SimpleNamespace(
-        name="openhound-faker", package_version="test", metadata=None
+        name="openhound-sample", package_version="test", metadata=None
     )
     monkeypatch.setattr(
         scheduler_worker.CollectorManager,
@@ -2611,7 +2614,7 @@ def test_managed_start_failure_retries_prepared_job_before_discovery(
     (submission,) = worker.executor.submitted
     args, _, future = submission
     assert args[1:] == (
-        "openhound-faker",
+        "openhound-sample",
         job_id,
         CLAIMED_PARAMS,
         COLLECTOR_SECRETS,
@@ -2763,7 +2766,7 @@ def test_invalid_managed_credentials_end_failed_without_start(
 def test_missing_managed_secret_reference_fails_without_local_fallback(
     managed_service, mock_bloodhound_api, monkeypatch, reference
 ):
-    monkeypatch.setenv("SOURCES__SOURCE__FAKER__CREDENTIALS", "local-credentials")
+    monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__CREDENTIALS", "local-credentials")
     state = mock_bloodhound_api.app.state
     state.collector_job_claim_response["secret_key_id"] = reference
     managed_service._poll()
@@ -3628,8 +3631,8 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
     monkeypatch, caplog
 ):
     collector = SimpleNamespace(
-        name="faker",
-        dlt_source=SimpleNamespace(section="source", name="random"),
+        name="sample",
+        dlt_source=SimpleNamespace(section="source", name="sample"),
         package_version="1.0.0",
         metadata=None,
     )
@@ -3642,9 +3645,9 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
 
     def capture_pipeline(extension):
         observed_configuration.update(
-            node_count=dlt.config.get("sources.source.random.node_count", int),
-            filters=dlt.config.get("sources.source.random.filters", list),
-            token=dlt.secrets.get("sources.source.random.credentials.token", str),
+            node_count=dlt.config.get("sources.source.sample.node_count", int),
+            filters=dlt.config.get("sources.source.sample.filters", list),
+            token=dlt.secrets.get("sources.source.sample.credentials.token", str),
         )
         return {"collect": []}
 
@@ -3652,16 +3655,16 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
 
     with caplog.at_level(logging.INFO, logger="openhound.scheduler.service"):
         result = _subprocess_collect(
-            "faker",
+            "sample",
             "collector-job-123",
             {
                 "sources": {
-                    "source": {"random": {"node_count": 4, "filters": ["one", "two"]}}
+                    "source": {"sample": {"node_count": 4, "filters": ["one", "two"]}}
                 }
             },
             {
                 "sources": {
-                    "source": {"random": {"credentials": {"token": "secret-value"}}}
+                    "source": {"sample": {"credentials": {"token": "secret-value"}}}
                 }
             },
         )
@@ -3696,7 +3699,7 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
         (
             {
                 "sources": {
-                    "source": {"random": {"node_count": "private-credential-value"}}
+                        "source": {"sample": {"node_count": "private-credential-value"}}
                 }
             },
             {},
@@ -3706,7 +3709,7 @@ def test_managed_worker_resolves_nested_configuration_before_pipeline(
             CLAIMED_PARAMS,
             {
                 "sources": {
-                    "source": {"random": {"node_count": "private-credential-value"}}
+                        "source": {"sample": {"node_count": "private-credential-value"}}
                 }
             },
             "could not be resolved; check setting types and required fields",
@@ -3733,7 +3736,7 @@ def test_managed_configuration_failure_is_logged_and_reported_with_the_same_reas
         scheduler_worker.dataflow,
         "pipeline",
         lambda extension: {
-            "node_count": dlt.config.get("sources.source.random.node_count", int)
+            "node_count": dlt.config.get("sources.source.sample.node_count", int)
         },
     )
     with (
@@ -3741,7 +3744,7 @@ def test_managed_configuration_failure_is_logged_and_reported_with_the_same_reas
         pytest.raises(ManagedConfigurationError) as error,
     ):
         _subprocess_collect(
-            "faker",
+            "sample",
             "collector-job-123",
             params,
             secrets,
@@ -3781,6 +3784,38 @@ def test_managed_configuration_failure_is_logged_and_reported_with_the_same_reas
         for record in caplog.records
     )
     assert "private-credential-value" not in json.dumps(request)
+
+
+def test_managed_worker_registers_real_sample_source_in_a_fresh_process(monkeypatch):
+    monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__NODE_COUNT", "999")
+    code = """
+from pathlib import Path
+from openhound.core.collect import Collector
+from openhound.scheduler.worker import _subprocess_collect, dataflow
+
+def inspect_source(self, source):
+    return {"node_count": len(list(source.with_resources("computer")))}
+
+Collector.run = inspect_source
+def inspect_collection(extension):
+    return extension.collector(output_path=Path("."), resources=["computer"])
+
+dataflow.pipeline = inspect_collection
+result = _subprocess_collect(
+    "sample", "e0d43dbd-2cdf-4d68-9a81-2f95cd58a92f",
+    {"sources": {"source": {"sample": {"node_count": 4}}}}, {}
+)
+assert result.results == {"node_count": 4}, result.results
+result = _subprocess_collect(
+    "sample", "second-job", {"sources": {"source": {"sample": {"node_count": 2}}}}, {}
+)
+assert result.results == {"node_count": 2}, result.results
+import dlt
+assert dlt.config.get("sources.source.sample.node_count", int) == 999
+"""
+    subprocess.run(
+        [sys.executable, "-c", code], check=True, capture_output=True, timeout=30
+    )
 
 
 class FakeClock:
@@ -3864,7 +3899,7 @@ def test_managed_job_uses_shared_poll_loop_without_polling_for_new_jobs(
         service._poll()
 
     assert submitted[0][1:] == (
-        "openhound-faker",
+        "openhound-sample",
         "collector-job-123",
         {"node_count": 4},
         {"token": "secret-value"},
@@ -4109,7 +4144,7 @@ def test_managed_worker_failure_ends_job_failed(
             "job_id": "collector-job-123",
             "body": {
                 "outcome": "failed",
-                "failure_message": "Unexpected error while running 'openhound-faker' collector",
+                "failure_message": "Unexpected error while running 'openhound-sample' collector",
             },
         }
     ]
@@ -4692,7 +4727,7 @@ def test_managed_collection_failure_ends_failed_without_upload(
     monkeypatch.setattr(service.client, "upload_collector_job_data", unexpected_upload)
     service.jobs._handle_completed_job(job_id)
     assert ends[0][0] == (str(job_id), ManagedJobOutcome.FAILED)
-    assert ends[0][1]["failure_message"] == "Collector 'openhound-faker' not found"
+    assert ends[0][1]["failure_message"] == "Collector 'openhound-sample' not found"
     assert service.worker.future is service.worker.job_running is None
 
 
@@ -4703,6 +4738,8 @@ def test_managed_collection_stages_then_uploads_before_job_end(
     service = mock_managed_service
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / ".dlt"))
+    monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__NODE_COUNT", "3")
+    monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__SOFTWARE_PER_COMPUTER", "2")
     if saved_runs:
         monkeypatch.setenv("OPENHOUND__RUNS_DIRECTORY", str(tmp_path / "runs"))
     monkeypatch.setattr(
@@ -4711,7 +4748,7 @@ def test_managed_collection_stages_then_uploads_before_job_end(
         lambda value: tmp_path if value == "/tmp/openhound" else Path(value),
     )
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
-    result = _subprocess_collect("faker", job_id, managed=True)
+    result = _subprocess_collect("sample", job_id, managed=True)
     assert result.data_files
     assert mock_bloodhound_api.app.state.managed_ingest_requests == []
     assert mock_bloodhound_api.app.state.ingested_nodes == 0
@@ -4725,8 +4762,8 @@ def test_managed_collection_stages_then_uploads_before_job_end(
 
     state = mock_bloodhound_api.app.state
     assert state.managed_ingest_requests == [str(job_id)] * len(result.data_files)
-    assert state.managed_ingested_nodes == 1000
-    assert state.managed_ingested_edges == 10000
+    assert state.managed_ingested_nodes == 13
+    assert state.managed_ingested_edges == 15
     assert state.collector_job_end_requests == [
         {"job_id": str(job_id), "body": {"outcome": "succeeded"}}
     ]
@@ -4735,8 +4772,8 @@ def test_managed_collection_stages_then_uploads_before_job_end(
     if saved_runs:
         workspace = result.output_path.parent
         assert (workspace / "run.json").is_file()
-        assert (workspace / "raw" / "faker").is_dir()
-        assert (workspace / "pipelines" / "faker_convert" / "state.json").is_file()
+        assert (workspace / "raw" / "sample").is_dir()
+        assert (workspace / "pipelines" / "sample_convert" / "state.json").is_file()
 
 
 def test_failed_managed_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
