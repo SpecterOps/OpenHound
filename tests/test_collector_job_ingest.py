@@ -1,9 +1,15 @@
+import asyncio
+import ssl
+from io import BytesIO
 from uuid import UUID
 
+import httpx2
 import pytest
 import requests
 
 import openhound
+from openhound.core.clients import bloodhound_enterprise
+from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound import BloodHoundHTTPError
 from openhound.core.clients.bloodhound_enterprise import BloodHoundEnterprise
 
@@ -77,9 +83,6 @@ def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
     import base64
     import hashlib
     import hmac
-    from io import BytesIO
-
-    from openhound.core.clients.bhe_credentials import BHECredentials
 
     content = b'{"graph":{"nodes":[],"edges":[]}}' * 50000
     stream = BytesIO(content)
@@ -112,3 +115,102 @@ def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
     )
     client.upload_cloud_collector_job_data(JOB_ID, stream)
     assert calls == ["bhesignature old-id", "bhesignature new-id"]
+
+
+def test_staged_upload_ca_bundle_precedence(monkeypatch, tmp_path):
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    monkeypatch.setattr(ssl, "create_default_context", lambda **kwargs: kwargs)
+    assert bloodhound_enterprise._cloud_upload_tls_verify() is True
+    monkeypatch.setenv("CURL_CA_BUNDLE", str(tmp_path))
+    assert bloodhound_enterprise._cloud_upload_tls_verify() == {"capath": str(tmp_path)}
+    pem = str(tmp_path / "ca.pem")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", pem)
+    assert bloodhound_enterprise._cloud_upload_tls_verify() == {"cafile": pem}
+
+
+@pytest.mark.parametrize("redirect_status", [307, 308])
+def test_staged_upload_replays_signed_post_after_redirect_and_401(
+    monkeypatch, redirect_status
+):
+    events = []
+    endpoint = f"/api/v2/collie-job-queue/{JOB_ID}/ingest"
+    target = endpoint + "/?part=1"
+    client = BloodHoundEnterprise(
+        "key",
+        "old",
+        "https://bhe.example",
+        credential_refresh=lambda: BHECredentials("new-key", "new"),
+    )
+    sign = client._signed_headers
+
+    def track_signature(method, path, body):
+        events.append(("sign", path))
+        return sign(method, path, body)
+
+    async def respond(self, request):
+        assert request.method == "POST"
+        assert await request.aread() == b"payload"
+        assert request.headers["Content-Length"] == "7"
+        events.append(
+            ("post", request.url.raw_path.decode(), request.headers["Authorization"])
+        )
+        if request.url.raw_path.decode() == endpoint:
+            return httpx2.Response(
+                redirect_status, headers={"Location": "ingest/?part=1"}
+            )
+        return httpx2.Response(
+            401 if request.headers["Authorization"].endswith("old") else 202
+        )
+
+    monkeypatch.setattr(client, "_signed_headers", track_signature)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", respond)
+    data = BytesIO(b"prefixpayload")
+    data.seek(6)
+    asyncio.run(
+        client.upload_staged_cloud_collector_job_data(
+            str(JOB_ID), data, lambda: events.append("heartbeat check")
+        )
+    )
+    assert events == [
+        ("sign", endpoint),
+        "heartbeat check",
+        ("post", endpoint, "bhesignature old"),
+        ("sign", target),
+        "heartbeat check",
+        ("post", target, "bhesignature old"),
+        ("sign", target),
+        "heartbeat check",
+        ("post", target, "bhesignature new"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("location", "expected_posts"),
+    [
+        ("https://elsewhere.example/ingest", 1),
+        ("http://bhe.example/ingest", 1),
+        ("https://bhe.example:8443/ingest", 1),
+        ("/loop", 2),
+    ],
+)
+def test_staged_upload_rejects_unsafe_or_excessive_redirects(
+    monkeypatch, location, expected_posts
+):
+    posts = []
+
+    async def respond(request):
+        posts.append(request.url)
+        return httpx2.Response(307, headers={"Location": location})
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond), max_redirects=1)
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: http)
+    client = BloodHoundEnterprise("key", "id", "https://bhe.example")
+    with pytest.raises(BloodHoundHTTPError) as error:
+        asyncio.run(
+            client.upload_staged_cloud_collector_job_data(
+                str(JOB_ID), BytesIO(b"payload"), lambda: None
+            )
+        )
+    assert error.value.code == 307
+    assert len(posts) == expected_posts

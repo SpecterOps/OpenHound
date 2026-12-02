@@ -4,7 +4,9 @@ import hashlib
 import json
 import logging
 import math
+import os
 import socket
+import ssl
 import time
 from collections.abc import Callable
 from enum import Enum
@@ -77,6 +79,16 @@ def _safe_cloud_collection_request_error(error: Exception) -> Exception:
     if isinstance(error, requests.RequestException):
         return type(error)("Cloud Collection request failed")
     return RuntimeError("Cloud Collection request failed")
+
+
+def _cloud_upload_tls_verify() -> ssl.SSLContext | bool:
+    """Honor the CA bundle used by requests for the other BHE endpoints."""
+    bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    if not bundle:
+        return True
+    if os.path.isdir(bundle):
+        return ssl.create_default_context(capath=bundle)
+    return ssl.create_default_context(cafile=bundle)
 
 
 class BloodHoundEnterprise(BloodHound):
@@ -296,6 +308,7 @@ class BloodHoundEnterprise(BloodHound):
     ) -> None:
         """Stream a staged file with a cancellable transport and one 401 retry."""
         path = self._cloud_upload_path(job_id)
+        url = httpx2.URL(self.base_uri + path)
         position = data.tell()
         length = data.seek(0, 2) - position
 
@@ -303,8 +316,11 @@ class BloodHoundEnterprise(BloodHound):
             while chunk := data.read(1024 * 1024):
                 yield chunk
 
-        async with httpx2.AsyncClient(timeout=httpx2.Timeout(120, connect=10)) as http:
+        async with httpx2.AsyncClient(
+            timeout=httpx2.Timeout(120, connect=10), verify=_cloud_upload_tls_verify()
+        ) as http:
             refreshed = False
+            redirects = 0
             while True:
                 data.seek(position)
                 credentials = self.token_id, self.token_key
@@ -314,11 +330,21 @@ class BloodHoundEnterprise(BloodHound):
                 if credentials != (self.token_id, self.token_key):
                     # The heartbeat refreshed credentials after we signed this file.
                     continue
-                response = await http.post(
-                    self.base_uri + path, headers=headers, content=chunks()
-                )
+                response = await http.post(url, headers=headers, content=chunks())
                 if response.is_success:
                     return
+                redirect = response.next_request
+                if (
+                    response.status_code in (307, 308)
+                    and redirect is not None
+                    and redirect.url.origin == url.origin
+                    and redirects < http.max_redirects
+                ):
+                    # Replay only to the same BHE origin, signing the new target.
+                    url = redirect.url
+                    path = url.raw_path.decode("ascii")
+                    redirects += 1
+                    continue
                 if (
                     response.status_code == 401
                     and not refreshed
