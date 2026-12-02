@@ -360,8 +360,8 @@ class BloodHoundEnterprise(BloodHound):
         *,
         before_attempt: Callable[[], None] | None = None,
         dispatch: RequestDispatcher | None = None,
-    ) -> None:
-        """Report a job's final outcome, retrying transient request failures."""
+    ) -> bool:
+        """Report a final outcome and return whether BHE acknowledged it."""
         path = f"/api/v2/collie-job-queue/{job_id}/end"
         payload: dict[str, Any] = {"outcome": outcome.value}
         if failure_message is not None:
@@ -413,7 +413,7 @@ class BloodHoundEnterprise(BloodHound):
                         "Cloud Collection job is no longer actionable; discarding local state.",
                         extra=log_context,
                     )
-                    return
+                    return False
                 retryable = self._is_transient_request_error(
                     error,
                     (requests.ConnectionError, requests.Timeout),
@@ -450,7 +450,7 @@ class BloodHoundEnterprise(BloodHound):
                     job_id,
                     extra=log_context,
                 )
-                return
+                return True
 
     def ingest(self, data: str) -> None:
         path = "/api/v2/ingest"
