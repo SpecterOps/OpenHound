@@ -11,8 +11,10 @@ from unittest.mock import Mock
 from urllib.request import urlopen
 
 import pytest
+import requests
 
 from openhound.scheduler import events
+from openhound.scheduler.cloud_jobs import CloudJobs
 from openhound.scheduler.status import (
     SchedulerStatus,
     receive_worker_phases,
@@ -181,6 +183,33 @@ def test_late_collection_start_and_draining_event():
     assert started.kwargs["extension"] == "aws"
     assert draining.args == ("SchedulerDraining",)
     assert draining.kwargs == {"job_id": "next-job"}
+
+
+def test_job_events_distinguish_acknowledged_failure_and_claim_loss():
+    status = SchedulerStatus()
+    status.events = Mock()
+    client = Mock()
+    worker = Mock(collector_name="aws")
+    jobs = CloudJobs(
+        client, worker, stopping=lambda: False, status=status, secrets_manager=Mock()
+    )
+    client.end_cloud_collector_job.side_effect = [requests.Timeout(), True, False, True]
+    with pytest.raises(requests.Timeout):
+        jobs._report_cloud_credential_failure("failed")
+    status.events.emit.assert_not_called()
+    jobs._report_cloud_credential_failure("failed")
+    jobs._end_job("missing", None)
+    jobs._end_job("completed", None)
+    jobs._abort_cloud_job("aborted")
+    assert [call.args[0] for call in status.events.emit.call_args_list] == [
+        "CollectionFailed",
+        "CollectionSucceeded",
+        "CollectionAborted",
+    ]
+    assert status.events.emit.call_args_list[0].kwargs["note"] == (
+        "Collection failed while preparing credentials"
+    )
+    worker.abort.assert_called_once_with()
 
 
 def test_event_api_timeout_denial_and_full_queue_are_best_effort(

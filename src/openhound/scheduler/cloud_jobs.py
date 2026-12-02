@@ -738,6 +738,13 @@ class CloudJobs:
         try:
             if self.worker.future is not None:
                 self.worker.abort()
+            if self.status is not None:
+                self.status.emit(
+                    "CollectionAborted",
+                    job_id=job_id,
+                    extension=self.worker.collector_name,
+                    note="Local collection stopped after losing its job claim",
+                )
         finally:
             self._clear_active_job(job_id)
 
