@@ -23,7 +23,6 @@ from openhound.core.clients.bloodhound_enterprise import (
     BloodHoundEnterprise,
     CloudCollectorJobOutcome,
     CollectorJobRequest,
-    CollectorJobRequestRunner,
     RequestBody,
 )
 from openhound.core.clients.models.jobs import CollectorJob
@@ -38,6 +37,8 @@ from openhound.scheduler.worker import CollectionWorker, Result
 logger = logging.getLogger("openhound.scheduler.service")
 
 _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS = 60
+# Leave time within the drain budget to reap local work and release its claim.
+_RELEASE_RESERVE_SECONDS = 5
 HEARTBEAT_INTERVAL = 300  # seconds; BHE's default claim TTL is 15 minutes
 _HEARTBEAT_RETRY_INTERVAL = 30
 
@@ -52,6 +53,14 @@ class CloudJobProcessingError(RuntimeError):
 
 class _CloudClaimLost(CancelledError):
     """Stop delivery and unwind open resources before discarding the job."""
+
+
+class _DrainCutoff(CancelledError):
+    """Unwind pending work when its share of the shutdown budget is spent."""
+
+
+class _CredentialsRotated(Exception):
+    """The signed upload has not been dispatched and must be rebuilt."""
 
 
 @dataclass(frozen=True)
@@ -90,8 +99,8 @@ class CloudJobs:
         self._pending_cloud_failure: str | None = None
         self._pending_cloud_failure_summary = "Credential document is invalid"
         self._claim_lost = False
-        self._claim_unconfirmed = False
         self._job_ended = False
+        self._ended_result: Result | None = None
         self._drain_deadline: float | None = None
         self._upload_failure: str | None = None
         self.next_heartbeat_at: float | None = None
@@ -108,11 +117,11 @@ class CloudJobs:
         )
 
     def poll(self, interval: int) -> float:
-        if self._poll_started_job():
-            return self._heartbeat_delay(interval)
-
-        if not self._stopping() or self._has_pending_cloud_job:
-            self._try_poll_cloud_jobs(interval)
+        try:
+            if not self._poll_started_job() and not self._stopping():
+                self._try_poll_cloud_jobs(interval)
+        except _DrainCutoff:
+            return 0
         return self._heartbeat_delay(interval)
 
     def _try_poll_cloud_jobs(self, interval: int) -> None:
@@ -126,40 +135,48 @@ class CloudJobs:
                 interval,
             )
 
-    def drain_once(self, interval: int, *, after_poll: bool = False) -> float | None:
-        """Resolve existing reservations and finish started work without discovery."""
-        if self._has_pending_cloud_job:
-            # Reconcile reservations before draining a worker that they may start.
-            delay = self._reconcile_during_shutdown(interval, after_poll=after_poll)
-            if delay is not None:
-                return delay
-        if self._poll_started_job(shutting_down=True):
-            return self._heartbeat_delay(interval)
-        return None
-
-    def _reconcile_during_shutdown(
-        self, interval: int, *, after_poll: bool
-    ) -> float | None:
-        now = time.monotonic()
+    def begin_shutdown(self) -> None:
         if self._drain_deadline is None:
-            self._drain_deadline = now + _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS
-            if after_poll:
-                # A poll that just ran keeps its usual delay before a retry.
-                return min(interval, _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS)
-        if now >= self._drain_deadline:
-            self._discard_unresolved_cloud_job()
-            return None
+            self._drain_deadline = time.monotonic() + _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS
 
-        self._try_poll_cloud_jobs(interval)
-        if self._has_pending_cloud_job:
-            return max(0, min(interval, self._drain_deadline - time.monotonic()))
-        return None
+    def _check_budget(self, *, releasing: bool = False) -> None:
+        if self._stopping():
+            self.begin_shutdown()
+        if self._drain_deadline is not None:
+            reserve = 0 if releasing else _RELEASE_RESERVE_SECONDS
+            if time.monotonic() >= self._drain_deadline - reserve:
+                raise _DrainCutoff
+
+    def drain_once(self, interval: int, *, after_poll: bool = False) -> float | None:
+        """Reconcile and finish existing work within one budget, without discovery."""
+        self.begin_shutdown()
+        try:
+            self._check_budget()
+            if self._has_pending_cloud_job and not after_poll:
+                self._try_poll_cloud_jobs(interval)
+            if not self._has_pending_cloud_job and not self._poll_started_job():
+                return None
+            self._check_budget()
+        except _DrainCutoff:
+            self._stop_for_shutdown()
+            return None
+        # A long discovery interval must not hide a finished collection until
+        # the release cutoff. Back off failed delivery/reconciliation attempts.
+        if self.worker.job_running is not None and not self.worker.done:
+            return self._heartbeat_delay(1)
+        return self._heartbeat_delay(min(interval, _HEARTBEAT_RETRY_INTERVAL))
+
+    def _check_discovery(self) -> None:
+        if self._stopping():
+            raise _DrainCutoff
 
     def check_cloud_collector_jobs(self) -> CollectorJob | None:
         """Return the first available job from the Cloud Collection queue."""
         logger.info("Checking for new Cloud Collection jobs in BloodHound Enterprise.")
         collector_name = self.worker.collector_name
-        available_jobs = self.client.available_cloud_collector_jobs(collector_name)
+        available_jobs = self.client.available_cloud_collector_jobs(
+            collector_name, before_attempt=self._check_discovery
+        )
         for job in available_jobs.data.jobs:
             if job.job_key == collector_name:
                 return job
@@ -234,7 +251,9 @@ class CloudJobs:
             return None
         self._pending_cloud_claim = job_id
         try:
-            job = self.client.claim_cloud_collector_job(job_id)
+            job = self.client.claim_cloud_collector_job(
+                job_id, before_attempt=self._check_budget
+            )
         except BloodHoundHTTPError as error:
             if error.code in (404, 409):
                 # An existing claimed job held by this client would return 200.
@@ -254,6 +273,7 @@ class CloudJobs:
             self.status.transition(job_id, "preparing")
         context = {"job_id": job_id}
         logger.info("Job successfully picked up", extra=context)
+        self._check_budget()
         try:
             credentials, environment = self._load_cloud_credentials(job)
         except CredentialPreparationError as error:
@@ -286,23 +306,41 @@ class CloudJobs:
         self._pending_cloud_claim = None
         self._pending_cloud_start = None
 
-    def _discard_unresolved_cloud_job(self) -> None:
-        """Drop local reconciliation state when the shutdown deadline expires."""
-        job_id = self._pending_cloud_failure or self._pending_cloud_claim
+    def _stop_for_shutdown(self) -> None:
+        """Stop local work first; release the claim only within the remaining budget."""
+        job_id = (
+            self.worker.job_running
+            or self._pending_cloud_failure
+            or self._pending_cloud_claim
+        )
         if job_id is None and self._pending_cloud_start is not None:
             job_id = str(self._pending_cloud_start.job.id)
 
-        # A request may have committed before its response was lost. BHE owns
-        # the job's outcome and lease-expiry recovery for any remaining claim.
-        logger.warning(
-            "Cloud Collection job %s was unresolved at the shutdown deadline; "
-            "BHE state is unconfirmed.",
-            job_id,
-            extra={"job_id": job_id},
-        )
-        self._clear_pending_cloud_start()
-        self._pending_cloud_failure = None
-        if job_id is not None:
+        if job_id is None:
+            return
+        assert isinstance(job_id, str)
+        try:
+            if self._job_ended:
+                self.worker.release(self._ended_result)
+                return
+            if self.worker.job_running is not None:
+                self.worker.abort()
+            if not self._claim_lost:
+                self._check_budget(releasing=True)
+                self.client.end_cloud_collector_job(
+                    job_id,
+                    CloudCollectorJobOutcome.REQUEUE,
+                    before_attempt=partial(self._check_budget, releasing=True),
+                )
+        except Exception:  # noqa: BLE001 - best effort; never log provider data
+            logger.warning(
+                "Cloud Collection job %s unresolved at shutdown deadline; BHE state is unconfirmed.",
+                job_id,
+                extra={"job_id": job_id},
+            )
+        finally:
+            self._clear_pending_cloud_start()
+            self._pending_cloud_failure = None
             self._clear_active_job(job_id)
 
     def _require_cloud_runtime(self) -> Callable[[PreparedCloudJob], None]:
@@ -342,12 +380,15 @@ class CloudJobs:
                 # already running remotely; re-claiming it would return 409.
                 self._pending_cloud_start = prepared
             if prepared is not None:
+                self._check_budget()
                 runner(prepared)
                 self._clear_pending_cloud_start()
                 if self.status is not None and self.worker.job_running is None:
                     job_id = str(prepared.job.id)
                     if self._pending_cloud_failure != job_id:
                         self.status.release(job_id)
+        except _DrainCutoff:
+            raise
         except Exception:  # noqa: BLE001 - redact Cloud Collection runtime errors
             raise CloudJobProcessingError(
                 "Cloud Collection job processing failed"
@@ -376,13 +417,16 @@ class CloudJobs:
             if attempt is None:
                 return
         try:
-            self.client.start_cloud_collector_job(job_id)
+            self.client.start_cloud_collector_job(
+                job_id, before_attempt=self._check_budget
+            )
         except BloodHoundHTTPError as error:
             if error.code in (404, 409):
                 self._clear_pending_cloud_start()
                 if self.status is not None:
                     self.status.release(job_id)
             raise
+        self._check_budget()
         self._clear_pending_cloud_start()
         logger.info("Cloud Collection job %s started successfully.", job_id)
         self.next_heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
@@ -411,11 +455,6 @@ class CloudJobs:
     def _end_job(self, job_id: str, failure_message: str | None) -> None:
         if self.status is not None:
             self.status.transition(job_id, "finalizing")
-        before_attempt = (
-            partial(self._check_claim_before_request, job_id)
-            if self.next_heartbeat_at is not None
-            else None
-        )
         try:
             self.client.end_cloud_collector_job(
                 job_id,
@@ -425,7 +464,7 @@ class CloudJobs:
                     else CloudCollectorJobOutcome.FAILED
                 ),
                 failure_message=failure_message,
-                before_attempt=before_attempt,
+                before_attempt=partial(self._check_claim_before_request, job_id),
             )
         except BloodHoundHTTPError as error:
             if error.code != 404:
@@ -435,39 +474,39 @@ class CloudJobs:
                 job_id,
             )
 
-    def _poll_started_job(self, *, shutting_down: bool = False) -> bool:
+    def _poll_started_job(self) -> bool:
         """Renew active work or deliver its completed result."""
         job_id = self.worker.job_running
         if job_id is None:
             return False
         assert isinstance(job_id, str)
         try:
-            if self._claim_lost:
-                self._abort_cloud_job(job_id)
-                return False
             if self.worker.done:
-                self._handle_completed_job(job_id)
-            else:
-                self._renew_claim_if_due(job_id)
+                try:
+                    self._handle_completed_job(job_id)
+                except CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - local failure must not starve renewal
+                    logger.error(
+                        "Error reporting completed Cloud Collection job; will retry."
+                    )
+            self._renew_claim_if_due(job_id)
         except _CloudClaimLost:
             self._abort_cloud_job(job_id)
-        except Exception:  # noqa: BLE001 - redact sensitive errors; retain work for retry
-            logger.error(
-                "Error reporting completed Cloud Collection job%s; will retry.",
-                " during shutdown" if shutting_down else "",
-            )
         return self.worker.job_running is not None
 
     def _handle_completed_job(self, job_id: str) -> None:
-        result, failure = self.worker.completed_result()
-        if result is not None and result.output_path is not None:
-            if not self._deliver_result(job_id, result):
-                return
-            failure = self._upload_failure
         if not self._job_ended:
+            result, failure = self.worker.completed_result()
+            if result is not None and result.output_path is not None:
+                if not self._deliver_result(job_id, result):
+                    return
+                failure = self._upload_failure
             self._end_job(job_id, failure)
             self._job_ended = True
-        self.worker.release(result)
+            self._ended_result = result
+            self.next_heartbeat_at = None
+        self.worker.release(self._ended_result)
         self._clear_active_job(job_id)
 
     def _deliver_result(self, job_id: str, result: Result) -> bool:
@@ -482,7 +521,7 @@ class CloudJobs:
         def upload(data: BinaryIO) -> None:
             self._check_claim_before_request(job_id)
             self.client.upload_cloud_collector_job_data(
-                job_id, data, run_attempt=self._upload_runner(job_id)
+                job_id, data, run_attempt=partial(self._run_upload_attempt, job_id)
             )
 
         try:
@@ -507,36 +546,42 @@ class CloudJobs:
         self.next_heartbeat_at = None
         self._upload_failure = None
         self._claim_lost = False
-        self._claim_unconfirmed = False
         self._job_ended = False
+        self._ended_result = None
         if self.status is not None:
             self.status.release(job_id)
 
     def _heartbeat_delay(self, interval: float) -> float:
-        if self.next_heartbeat_at is None:
-            return interval
-        return max(0, min(interval, self.next_heartbeat_at - time.monotonic()))
+        now = time.monotonic()
+        if self.next_heartbeat_at is not None:
+            interval = min(interval, self.next_heartbeat_at - now)
+        if self._drain_deadline is not None:
+            interval = min(
+                interval, self._drain_deadline - _RELEASE_RESERVE_SECONDS - now
+            )
+        return max(0, interval)
 
     def _check_claim_before_request(self, job_id: str) -> None:
-        if not self._renew_claim_if_due(job_id):
-            raise requests.ConnectionError("Cloud Collection claim check deferred")
+        self._renew_claim_if_due(job_id)
+        self._check_budget()
 
-    def _renew_claim_if_due(self, job_id: str) -> bool:
+    def _renew_claim_if_due(self, job_id: str) -> None:
         if self._claim_lost:
             raise _CloudClaimLost
         now = time.monotonic()
         if self.next_heartbeat_at is None or now < self.next_heartbeat_at:
-            return not self._claim_unconfirmed
+            return
 
         try:
-            self.client.heartbeat_cloud_collector_job(job_id)
-        except _CloudClaimLost:
+            self.client.heartbeat_cloud_collector_job(
+                job_id, before_attempt=self._check_budget
+            )
+        except CancelledError:
             raise
         except Exception as error:  # noqa: BLE001
             if isinstance(error, BloodHoundHTTPError) and error.code == 404:
                 self._claim_lost = True
                 raise _CloudClaimLost from None
-            self._claim_unconfirmed = True
             self.next_heartbeat_at = time.monotonic() + _HEARTBEAT_RETRY_INTERVAL
             logger.info(
                 "Cloud Collection job %s heartbeat request failed.",
@@ -550,15 +595,13 @@ class CloudJobs:
                 },
             )
         else:
-            self._claim_unconfirmed = False
             self.next_heartbeat_at = now + HEARTBEAT_INTERVAL
             logger.info("Cloud Collection job %s heartbeat succeeded.", job_id)
-        return not self._claim_unconfirmed
 
-    def _upload_runner(self, job_id: str) -> CollectorJobRequestRunner | None:
-        if self.next_heartbeat_at is None:
-            return None
-        return partial(self._run_upload_attempt, job_id)
+    def _before_dispatch(self, job_id: str, request: CollectorJobRequest) -> None:
+        self._check_claim_before_request(job_id)
+        if request.credentials != (self.client.token_key, self.client.token_id):
+            raise _CredentialsRotated
 
     def _run_upload_attempt(
         self,
@@ -569,21 +612,27 @@ class CloudJobs:
         position = (
             body.tell() if body is not None and not isinstance(body, bytes) else None
         )
-        for attempt in range(2):
+        retried = False
+        while True:
             self._check_claim_before_request(job_id)
             request = prepare_attempt()
+
             try:
                 with _upload_request(
                     request,
                     body,
-                    confirm_claim=partial(self._renew_claim_if_due, job_id),
+                    before_dispatch=partial(self._before_dispatch, job_id, request),
                 ) as finished:
-                    while not finished(self._heartbeat_delay(HEARTBEAT_INTERVAL)):
-                        self._renew_claim_if_due(job_id)
+                    # A shutdown signal can arrive during this poll, before drain_once.
+                    while not finished(self._heartbeat_delay(1)):
+                        self._check_claim_before_request(job_id)
                 return
+            except _CredentialsRotated:
+                continue
             except BloodHoundHTTPError as error:
-                if error.code != 401 or attempt:
+                if error.code != 401 or retried:
                     raise
+                retried = True
                 # A due heartbeat may have already replaced the rejected credentials.
                 self._check_claim_before_request(job_id)
                 credentials = (
@@ -619,7 +668,7 @@ def _upload_request(
     send: CollectorJobRequest,
     body: RequestBody,
     *,
-    confirm_claim: Callable[[], bool],
+    before_dispatch: Callable[[], None],
 ) -> Iterator[Callable[[float], bool]]:
     """Run one upload attempt, joining it before the staged file can close."""
     if body is None or isinstance(body, bytes):
@@ -643,26 +692,22 @@ def _upload_request(
             process.start()
         try:
             child.close()
-            dispatch_pending = False
             dispatched = False
             outcome_received = False
             outcome = None
 
             def finished(timeout: float) -> bool:
-                nonlocal dispatch_pending, dispatched, outcome_received, outcome
-                if dispatch_pending and confirm_claim():
-                    parent.send(None)
-                    dispatch_pending = False
-                    dispatched = True
-                # A child awaiting authorization cannot send an outcome yet.
+                nonlocal dispatched, outcome_received, outcome
                 handles = [process.sentinel]
-                if not dispatch_pending and not dispatched:
+                if not dispatched:
                     handles.append(parent)
                 ready = wait(handles, timeout)
                 if parent in ready:
                     message = parent.recv()
                     if message == "ready":
-                        dispatch_pending = True
+                        before_dispatch()
+                        parent.send(None)
+                        dispatched = True
                         return False
                     outcome, outcome_received = message, True
                     return True

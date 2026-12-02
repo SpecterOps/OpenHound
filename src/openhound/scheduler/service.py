@@ -18,7 +18,7 @@ from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound_enterprise import BloodHoundEnterprise
 from openhound.scheduler.cloud_jobs import CloudJobs, PreparedCloudJob
 from openhound.scheduler.standard_jobs import StandardJobs
-from openhound.scheduler.status import SchedulerStatus
+from openhound.scheduler.status import SchedulerStatus, wait_for_shutdown
 from openhound.scheduler.worker import CollectionWorker
 
 logger = logging.getLogger(__name__)
@@ -81,6 +81,8 @@ class Service:
 
     def _exit_handler(self, sig: int, frame) -> None:
         self.exit = True
+        if isinstance(self.jobs, CloudJobs):
+            self.jobs.begin_shutdown()
         if self.status is not None:
             self.status.draining = True
         logger.warning(f"Received signal {sig}, shutting down gracefully.")
@@ -127,9 +129,11 @@ class Service:
                     break
                 if delay is None:
                     delay = self.interval
-                if self.status is None:
-                    time.sleep(delay)
-                else:
+                if self.status is not None:
                     self.status.wait_for_shutdown(delay)
+                elif isinstance(self.jobs, CloudJobs):
+                    wait_for_shutdown(delay, lambda: self.exit)
+                else:
+                    time.sleep(delay)
         finally:
             self._shutdown(after_poll=after_poll)

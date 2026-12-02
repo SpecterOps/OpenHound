@@ -44,6 +44,7 @@ class JobStatus(str, Enum):
 class CloudCollectorJobOutcome(str, Enum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    REQUEUE = "requeue"
 
 
 CLOUD_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS = 10
@@ -241,7 +242,9 @@ class BloodHoundEnterprise(BloodHound):
         return JobsEnd.model_validate(response.json())
 
     # Cloud Collection queue
-    def available_cloud_collector_jobs(self, job_key: str) -> CollectorJobsAvailable:
+    def available_cloud_collector_jobs(
+        self, job_key: str, *, before_attempt: Callable[[], None] | None = None
+    ) -> CollectorJobsAvailable:
         """Fetch at most one job, ordered by priority and then creation time."""
         encoded_job_key = quote(f"eq:{job_key}", safe="")
         path = (
@@ -256,6 +259,7 @@ class BloodHoundEnterprise(BloodHound):
             response = self.request(
                 method="GET",
                 path=path,
+                before_attempt=before_attempt,
                 timeout=(
                     CLOUD_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS,
                     CLOUD_JOB_AVAILABLE_READ_TIMEOUT_SECONDS,
@@ -272,7 +276,9 @@ class BloodHoundEnterprise(BloodHound):
         except (ValueError, TypeError, KeyError):
             raise RuntimeError("Invalid Cloud Collection queue response") from None
 
-    def claim_cloud_collector_job(self, job_id: str) -> CollectorJob:
+    def claim_cloud_collector_job(
+        self, job_id: str, *, before_attempt: Callable[[], None] | None = None
+    ) -> CollectorJob:
         """Claim a job, retrying transient request failures."""
         path = f"/api/v2/collie-job-queue/{job_id}/claim"
         for attempt in range(1, CLOUD_JOB_CLAIM_MAX_ATTEMPTS + 1):
@@ -287,11 +293,14 @@ class BloodHoundEnterprise(BloodHound):
                 response = self.request(
                     method="POST",
                     path=path,
+                    before_attempt=before_attempt,
                     timeout=(
                         CLOUD_JOB_CLAIM_CONNECT_TIMEOUT_SECONDS,
                         CLOUD_JOB_CLAIM_READ_TIMEOUT_SECONDS,
                     ),
                 )
+            except CancelledError:
+                raise
             except Exception as error:  # noqa: BLE001 - redact provider errors
                 retryable = self._is_transient_request_error(
                     error, (requests.ConnectionError, requests.Timeout)
@@ -315,22 +324,28 @@ class BloodHoundEnterprise(BloodHound):
 
         raise AssertionError("Cloud Collection claim retry loop exited unexpectedly.")
 
-    def start_cloud_collector_job(self, job_id: str) -> None:
+    def start_cloud_collector_job(
+        self, job_id: str, *, before_attempt: Callable[[], None] | None = None
+    ) -> None:
         """Move a claimed job to running."""
         self.request(
             method="POST",
             path=f"/api/v2/collie-job-queue/{job_id}/start",
+            before_attempt=before_attempt,
             timeout=(
                 CLOUD_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS,
                 CLOUD_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS,
             ),
         )
 
-    def heartbeat_cloud_collector_job(self, job_id: str) -> None:
+    def heartbeat_cloud_collector_job(
+        self, job_id: str, *, before_attempt: Callable[[], None] | None = None
+    ) -> None:
         """Renew the claim for a running job."""
         self.request(
             method="POST",
             path=f"/api/v2/collie-job-queue/{job_id}/heartbeat",
+            before_attempt=before_attempt,
             timeout=(
                 CLOUD_JOB_LIFECYCLE_CONNECT_TIMEOUT_SECONDS,
                 CLOUD_JOB_LIFECYCLE_READ_TIMEOUT_SECONDS,
@@ -380,18 +395,25 @@ class BloodHoundEnterprise(BloodHound):
         if metadata is not None:
             payload["metadata"] = metadata
         body = json.dumps(payload).encode()
-        for attempt in range(1, CLOUD_JOB_END_MAX_ATTEMPTS + 1):
+        # Requeue releases ownership. A lost response must not replay a release
+        # against a later claim of the same job by this client identity.
+        max_attempts = (
+            1
+            if outcome == CloudCollectorJobOutcome.REQUEUE
+            else CLOUD_JOB_END_MAX_ATTEMPTS
+        )
+        for attempt in range(1, max_attempts + 1):
             log_context = {
                 "job_id": job_id,
                 "outcome": outcome.value,
                 "attempt": attempt,
-                "max_attempts": CLOUD_JOB_END_MAX_ATTEMPTS,
+                "max_attempts": max_attempts,
             }
             logger.info(
                 "Attempting to end Cloud Collection job %s (%s/%s).",
                 job_id,
                 attempt,
-                CLOUD_JOB_END_MAX_ATTEMPTS,
+                max_attempts,
                 extra=log_context,
             )
             logger.debug(
@@ -436,7 +458,7 @@ class BloodHoundEnterprise(BloodHound):
                     },
                 )
 
-                if not retryable or attempt == CLOUD_JOB_END_MAX_ATTEMPTS:
+                if not retryable or attempt == max_attempts:
                     raise _safe_cloud_collection_request_error(error) from None
 
                 logger.debug(

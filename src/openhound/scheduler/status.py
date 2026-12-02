@@ -33,6 +33,17 @@ class ActiveJob:
             self.state_since = at
 
 
+def wait_for_shutdown(seconds: float, stopping: Callable[[], bool]) -> bool:
+    # Python resumes sleep after a signal handler returns.
+    deadline = time.monotonic() + seconds
+    while not stopping():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.1))
+    return True
+
+
 class SchedulerStatus:
     def __init__(self) -> None:
         self.instance_id = str(uuid4())
@@ -42,14 +53,7 @@ class SchedulerStatus:
         self._lock = Lock()
 
     def wait_for_shutdown(self, seconds: float) -> bool:
-        # Signal handlers only set a flag, including when they interrupt a wait.
-        deadline = time.monotonic() + seconds
-        while not self.draining:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(remaining, 0.1))
-        return self.draining
+        return wait_for_shutdown(seconds, lambda: self.draining)
 
     def start(self) -> None:
         with self._lock:

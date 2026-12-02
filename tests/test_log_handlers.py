@@ -617,7 +617,7 @@ def logging_scheduler(configured_logger, monkeypatch):
         "https://bhe.example.test", "token", "id", "aws", cloud_collection=True
     )
     monkeypatch.setattr(
-        scheduler.client, "start_cloud_collector_job", lambda job_id: None
+        scheduler.client, "start_cloud_collector_job", lambda job_id, **kwargs: None
     )
     monkeypatch.setattr(
         scheduler.client, "end_cloud_collector_job", lambda *args, **kwargs: None
