@@ -64,3 +64,4 @@ for installing additional collectors.
 | Github | https://github.com/SpecterOps/openhound-github |
 | JAMF   | https://github.com/SpecterOps/openhound-jamf   |
 | Okta   | https://github.com/SpecterOps/openhound-okta   |
+| AWS    | https://github.com/SpecterOps/openhound-aws    |
