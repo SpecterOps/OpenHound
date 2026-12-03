@@ -167,18 +167,13 @@ def test_staged_upload_401_after_in_flight_rotation(
 
 
 @pytest.mark.parametrize("redirect_status", [307, 308])
-def test_staged_upload_replays_signed_post_after_redirect_and_401(
+def test_staged_upload_replays_signed_post_to_redirect_target(
     monkeypatch, redirect_status
 ):
     events = []
     endpoint = f"/api/v2/collie-job-queue/{JOB_ID}/ingest"
     target = endpoint + "/?part=1"
-    client = BloodHoundEnterprise(
-        "key",
-        "old",
-        "https://bhe.example",
-        credential_refresh=lambda: BHECredentials("new-key", "new"),
-    )
+    client = BloodHoundEnterprise("key", "id", "https://bhe.example")
     sign = client._signed_headers
 
     def track_signature(method, path, body):
@@ -189,16 +184,12 @@ def test_staged_upload_replays_signed_post_after_redirect_and_401(
         assert request.method == "POST"
         assert await request.aread() == b"payload"
         assert request.headers["Content-Length"] == "7"
-        events.append(
-            ("post", request.url.raw_path.decode(), request.headers["Authorization"])
-        )
+        events.append(("post", request.url.raw_path.decode()))
         if request.url.raw_path.decode() == endpoint:
             return httpx2.Response(
                 redirect_status, headers={"Location": "ingest/?part=1"}
             )
-        return httpx2.Response(
-            401 if request.headers["Authorization"].endswith("old") else 202
-        )
+        return httpx2.Response(202)
 
     monkeypatch.setattr(client, "_signed_headers", track_signature)
     monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", respond)
@@ -212,13 +203,40 @@ def test_staged_upload_replays_signed_post_after_redirect_and_401(
     assert events == [
         ("sign", endpoint),
         "heartbeat check",
-        ("post", endpoint, "bhesignature old"),
+        ("post", endpoint),
         ("sign", target),
         "heartbeat check",
-        ("post", target, "bhesignature old"),
-        ("sign", target),
-        "heartbeat check",
-        ("post", target, "bhesignature new"),
+        ("post", target),
+    ]
+
+
+def test_staged_upload_retries_401_at_redirect_target(monkeypatch):
+    client = BloodHoundEnterprise(
+        "key", "old", credential_refresh=lambda: BHECredentials("new-key", "new")
+    )
+    posts = []
+    responses = iter(
+        [
+            httpx2.Response(307, headers={"Location": "/redirected"}),
+            httpx2.Response(401),
+            httpx2.Response(202),
+        ]
+    )
+
+    async def respond(transport, request):
+        posts.append((request.url.path, request.headers["Authorization"]))
+        return next(responses)
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", respond)
+    asyncio.run(
+        client.upload_staged_cloud_collector_job_data(
+            str(JOB_ID), BytesIO(b"payload"), lambda: None
+        )
+    )
+    assert posts == [
+        (f"/api/v2/collie-job-queue/{JOB_ID}/ingest", "bhesignature old"),
+        ("/redirected", "bhesignature old"),
+        ("/redirected", "bhesignature new"),
     ]
 
 

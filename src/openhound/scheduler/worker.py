@@ -323,8 +323,8 @@ class CollectionWorker:
                 job_id,
                 dict(params or {}) if cloud_collection else None,
                 dict(secrets or {}) if cloud_collection else None,
-                *((self._staging,) if cloud_collection else ()),
-                *((dict(environment),) if cloud_collection and environment else ()),
+                self._staging,
+                dict(environment) if cloud_collection and environment else None,
                 **options,
             )
         except BrokenProcessPool:

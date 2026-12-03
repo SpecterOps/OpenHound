@@ -309,10 +309,6 @@ class BloodHoundEnterprise(BloodHound):
             timeout=(10, 120),
         )
 
-    @staticmethod
-    def _cloud_upload_path(job_id: UUID | str) -> str:
-        return f"/api/v2/collie-job-queue/{UUID(str(job_id))}/ingest"
-
     async def upload_staged_cloud_collector_job_data(
         self, job_id: str, data: BinaryIO, before_dispatch: Callable[[], None]
     ) -> None:
@@ -320,7 +316,7 @@ class BloodHoundEnterprise(BloodHound):
         path = self._cloud_upload_path(job_id)
         url = httpx2.URL(self.base_uri + path)
         position = data.tell()
-        length = data.seek(0, 2) - position
+        length = data.seek(0, os.SEEK_END) - position
 
         async def chunks():
             while chunk := data.read(1024 * 1024):
@@ -343,15 +339,9 @@ class BloodHoundEnterprise(BloodHound):
                 response = await http.post(url, headers=headers, content=chunks())
                 if response.is_success:
                     return
-                redirect = response.next_request
-                if (
-                    response.status_code in (307, 308)
-                    and redirect is not None
-                    and redirect.url.origin == url.origin
-                    and redirects < http.max_redirects
-                ):
-                    # Replay only to the same BHE origin, signing the new target.
-                    url = redirect.url
+                redirect_url = self._staged_upload_redirect(response)
+                if redirect_url is not None and redirects < http.max_redirects:
+                    url = redirect_url
                     path = url.raw_path.decode("ascii")
                     redirects += 1
                     continue
@@ -365,6 +355,22 @@ class BloodHoundEnterprise(BloodHound):
                 raise BloodHoundHTTPError(
                     "Cloud Collection upload failed", response.status_code
                 )
+
+    @staticmethod
+    def _cloud_upload_path(job_id: UUID | str) -> str:
+        return f"/api/v2/collie-job-queue/{UUID(str(job_id))}/ingest"
+
+    @staticmethod
+    def _staged_upload_redirect(response: httpx2.Response) -> httpx2.URL | None:
+        """Replay signed POSTs only for method-preserving, same-origin redirects."""
+        redirect = response.next_request
+        if (
+            response.status_code in (307, 308)
+            and redirect is not None
+            and redirect.url.origin == response.url.origin
+        ):
+            return redirect.url
+        return None
 
     def end_cloud_collector_job(
         self,
