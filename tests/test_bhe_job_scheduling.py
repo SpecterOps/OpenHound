@@ -1962,7 +1962,10 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
             logging.getLogger("example_extension.auth").error(
                 "Provider failure: %s", AWS_SECRET_KEY
             )
-            raise RuntimeError(AWS_SECRET_KEY)
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": AWS_SECRET_KEY}},
+                "AssumeRole",
+            )
         (output_path / "graph.json").write_text(Graph(graph={}).model_dump_json())
         return {"collect": ["account"], "convert": ["graph"]}
 
@@ -2003,6 +2006,9 @@ def test_active_aws_poll_uses_claimed_key_and_raw_secret_in_worker_environment(
     assert state.collector_job_end_requests[0]["body"]["outcome"] == (
         "failed" if failed else "succeeded"
     )
+    if failed:
+        reason = state.collector_job_end_requests[0]["body"]["failure_message"]
+        assert "AssumeRole returned AccessDenied" in reason
     assert len(state.managed_ingest_requests) == (0 if failed else 1)
     assert AWS_SECRET_KEY not in repr(state.collector_job_end_requests)
     assert AWS_SECRET_KEY not in caplog.text
@@ -2757,20 +2763,26 @@ def test_cloud_expired_claim_start_rejection_clears_preparation(
     assert state.collector_job_end_requests == []
 
 
+_FLAT_CONFIG_ERROR = (
+    "Cloud Collection job configuration must use nested TOML sections "
+    "(for example sources.source.aws); flat configuration is not supported"
+)
+
+
 @pytest.mark.parametrize(
-    "document",
+    "document,expected_reason",
     [
-        "plain-secret",
-        '{"malformed":',
-        '{"value":"  "}',
-        '{"value":null}',
-        '{"value":[]}',
-        '{"value":NaN}',
-        '{" ":"private-credential-value"}',
+        ("plain-secret", "Credential document must be a JSON object"),
+        ('{"malformed":', "Credential document must be a JSON object"),
+        ('{"value":"  "}', _FLAT_CONFIG_ERROR),
+        ('{"value":null}', _FLAT_CONFIG_ERROR),
+        ('{"value":[]}', _FLAT_CONFIG_ERROR),
+        ('{"value":NaN}', _FLAT_CONFIG_ERROR),
+        ('{" ":"private-credential-value"}', _FLAT_CONFIG_ERROR),
     ],
 )
 def test_invalid_cloud_credentials_end_failed_without_start(
-    managed_service, mock_bloodhound_api, document, caplog
+    managed_service, mock_bloodhound_api, document, expected_reason, caplog
 ):
     state = mock_bloodhound_api.app.state
 
@@ -2790,7 +2802,7 @@ def test_invalid_cloud_credentials_end_failed_without_start(
             "job_id": state.collector_job_claim_response["id"],
             "body": {
                 "outcome": "failed",
-                "failure_message": "Credential document is invalid",
+                "failure_message": expected_reason,
             },
         }
     ]
@@ -2814,7 +2826,7 @@ def test_missing_cloud_secret_reference_fails_without_local_fallback(
     assert managed_service.secret_requests == managed_service.handoffs == []
     assert (
         state.collector_job_end_requests[0]["body"]["failure_message"]
-        == "Credential document is invalid"
+        == "Cloud Collection job requires a valid secret_key_id reference"
     )
 
 
