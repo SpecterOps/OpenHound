@@ -20,7 +20,11 @@ import requests
 from requests.utils import DEFAULT_CA_BUNDLE_PATH
 
 from openhound.core.clients.bhe_credentials import BHECredentials
-from openhound.core.clients.bloodhound import BloodHound, BloodHoundHTTPError
+from openhound.core.clients.bloodhound import (
+    BloodHound,
+    BloodHoundHTTPError,
+    RequestDispatcher,
+)
 from openhound.core.clients.models.jobs import (
     ArtifactUploadSession,
     CollectorJob,
@@ -114,6 +118,7 @@ class BloodHoundEnterprise(BloodHound):
         timeout: tuple[float, float] | None = None,
         *,
         before_attempt: Callable[[], None] | None = None,
+        dispatch: RequestDispatcher | None = None,
     ):
         """Make a BHE request, retrying once after a 401 if refresh is configured."""
         position = (
@@ -128,6 +133,7 @@ class BloodHoundEnterprise(BloodHound):
                 body=body,
                 extra_headers=extra_headers,
                 timeout=timeout,
+                dispatch=dispatch,
             )
         except BloodHoundHTTPError as error:
             if error.code != 401 or self._credential_refresh is None:
@@ -144,6 +150,7 @@ class BloodHoundEnterprise(BloodHound):
             body=body,
             extra_headers=extra_headers,
             timeout=timeout,
+            dispatch=dispatch,
         )
 
     def _refresh_credentials(self) -> bool:
@@ -367,6 +374,7 @@ class BloodHoundEnterprise(BloodHound):
         metadata: dict[str, Any] | None = None,
         *,
         before_attempt: Callable[[], None] | None = None,
+        dispatch: RequestDispatcher | None = None,
     ) -> None:
         """Report a job's final outcome, retrying transient request failures."""
         path = f"/api/v2/collie-job-queue/{job_id}/end"
@@ -406,6 +414,7 @@ class BloodHoundEnterprise(BloodHound):
                     path=path,
                     body=body,
                     before_attempt=before_attempt,
+                    dispatch=dispatch,
                     timeout=(
                         CLOUD_JOB_END_CONNECT_TIMEOUT_SECONDS,
                         CLOUD_JOB_END_READ_TIMEOUT_SECONDS,

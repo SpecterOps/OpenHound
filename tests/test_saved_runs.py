@@ -322,7 +322,9 @@ def test_scheduler_opt_in_persists_failed_run(monkeypatch, tmp_path):
         lambda: SimpleNamespace(collectors=[extension]),
     )
     with pytest.raises(RuntimeError, match="conversion interrupted"):
-        worker._collect_in_worker("example", 42, staging_path=tmp_path / "staging")
+        worker._collect_in_worker(
+            "example", 42, worker.CloudStaging(tmp_path / "staging")
+        )
     directories = list((tmp_path / "runs").iterdir())
     assert len(directories) == 1
     run = SavedRun(directories[0])
@@ -383,7 +385,7 @@ def test_scheduler_runs_directory_precedence(
         dataflow, "pipeline", lambda **kwargs: calls.append(kwargs) or {}
     )
 
-    worker._collect_in_worker("example", 42, staging_path=tmp_path / "staging")
+    worker._collect_in_worker("example", 42, worker.CloudStaging(tmp_path / "staging"))
 
     run = calls[0].get("saved_run")
     if expected is None:

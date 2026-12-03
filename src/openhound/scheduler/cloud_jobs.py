@@ -4,11 +4,14 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, BinaryIO
 from uuid import UUID
+
+import requests
 
 from openhound.core.clients.aws_secrets_manager import AWSSecretsManager
 from openhound.core.clients.bloodhound import BloodHoundHTTPError
@@ -432,8 +435,23 @@ class CloudJobs:
             ),
             failure_message=failure_message,
             before_attempt=partial(self._heartbeat_if_due, job_id),
+            dispatch=partial(self._send_end_request, job_id),
         )
         self.next_heartbeat_at = None
+
+    def _send_end_request(
+        self, job_id: str, send: Callable[[], requests.Response]
+    ) -> requests.Response:
+        if self.next_heartbeat_at is None:
+            return send()
+        # Only the signed HTTP attempt runs off-thread. The scheduler owns
+        # credential refresh, claim checks, and the decision to send a retry.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            response = executor.submit(send)
+            while not response.done():
+                self._heartbeat_if_due(job_id)
+                wait((response,), timeout=self._heartbeat_delay())
+            return response.result()
 
     def _poll_running_job(self, job_id: str, *, shutting_down: bool = False) -> bool:
         """Return to discovery on normal completion; retry retained work next poll."""

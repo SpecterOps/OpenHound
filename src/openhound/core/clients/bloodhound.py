@@ -4,7 +4,9 @@ import hashlib
 import hmac
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from datetime import timedelta
+from functools import partial
 from typing import BinaryIO
 
 import requests
@@ -24,6 +26,8 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+RequestDispatcher = Callable[[Callable[[], requests.Response]], requests.Response]
 
 
 class BloodHoundHTTPError(DltException):
@@ -173,8 +177,11 @@ class BloodHound(BloodHoundClient):
         body: bytes | BinaryIO | None = None,
         extra_headers: dict[str, str] | None = None,
         timeout: tuple[float, float] | None = None,
+        *,
+        dispatch: RequestDispatcher | None = None,
     ):
-        return self._request(
+        send = partial(
+            self._request,
             method=method,
             path=path,
             headers=self._signed_headers(method, path, body),
@@ -182,6 +189,7 @@ class BloodHound(BloodHoundClient):
             extra_headers=extra_headers,
             timeout=timeout,
         )
+        return send() if dispatch is None else dispatch(send)
 
     def _signed_headers(
         self, method: str, path: str, body: bytes | BinaryIO | None

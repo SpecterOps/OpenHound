@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -59,6 +60,7 @@ from openhound.scheduler.configuration import CloudConfigurationError
 from openhound.scheduler.service import Service
 from openhound.scheduler.status import SchedulerStatus
 from openhound.scheduler.worker import (
+    CloudStaging,
     ExtensionNotFoundError,
     Result,
     _subprocess_collect,
@@ -424,7 +426,9 @@ def make_service(mock_bloodhound_api, monkeypatch, request):
         scheduler_worker.openhound_logging,
         "WorkerLogRouter",
         lambda context: SimpleNamespace(
-            queue=None, manager=SimpleNamespace(Queue=Queue), close=lambda: None
+            queue=None,
+            manager=SimpleNamespace(Queue=Queue, list=list),
+            close=lambda: None,
         ),
     )
 
@@ -2354,7 +2358,9 @@ def test_aws_preparation_keeps_safe_runtime_diagnostics(
 @pytest.mark.parametrize("collector_name", ["aws", "other"])
 def test_workers_keep_generic_document_validation(collector_name, tmp_path):
     with pytest.raises(CloudConfigurationError, match="nested TOML sections"):
-        _subprocess_collect(collector_name, "job", {"flat": "invalid"}, {}, tmp_path)
+        _subprocess_collect(
+            collector_name, "job", {"flat": "invalid"}, {}, CloudStaging(tmp_path)
+        )
 
 
 @pytest.mark.parametrize(
@@ -2477,7 +2483,7 @@ def test_cloud_poll_starts_claimed_job_and_tracks_worker(
             job_id,
             CLAIMED_PARAMS,
             COLLECTOR_SECRETS,
-            service.worker._staging_path,
+            service.worker._staging,
         )
     ]
     assert service.worker.job_running == job_id
@@ -2646,7 +2652,7 @@ def test_cloud_start_failure_retries_prepared_job_before_discovery(
         job_id,
         CLAIMED_PARAMS,
         COLLECTOR_SECRETS,
-        worker._staging_path,
+        worker._staging,
     )
     assert worker.future is future
     for forbidden in ("raw-provider-secret", "private-credential-value"):
@@ -4073,6 +4079,40 @@ def test_stalled_upload_reports_failure_after_retry_window(
     assert not result.output_path.exists()
 
 
+@pytest.mark.parametrize("claim_lost", [False, True])
+def test_heartbeat_while_end_response_is_outstanding(
+    mock_managed_service, monkeypatch, claim_lost
+):
+    service = mock_managed_service
+    started = threading.Event()
+    release_response = threading.Event()
+    end_requests = []
+    heartbeats = []
+
+    def request(method, url, **kwargs):
+        end_requests.append(url)
+        started.set()
+        assert release_response.wait(3), "no heartbeat while /end was in flight"
+        return SimpleNamespace(status_code=503 if claim_lost else 200, text="")
+
+    def heartbeat(job_id):
+        if started.is_set():
+            heartbeats.append(job_id)
+            if len(heartbeats) == 2:
+                release_response.set()
+                if claim_lost:
+                    raise BloodHoundHTTPError("claim lost", 404)
+
+    monkeypatch.setattr(requests, "request", request)
+    monkeypatch.setattr(service.client, "heartbeat_cloud_collector_job", heartbeat)
+    monkeypatch.setattr(cloud_jobs, "HEARTBEAT_INTERVAL", 0.02)
+    service.jobs.next_heartbeat_at = time.monotonic() + 0.02
+    service.jobs._finish_job("job", None)
+    assert len(end_requests) == 1
+    assert heartbeats == ["job", "job"]
+    assert service.jobs._active_job_id is None
+
+
 @pytest.mark.parametrize("first_status", [401, 503])
 @pytest.mark.parametrize("cancel", [False, True], ids=["heartbeat-503", "claim-lost"])
 def test_heartbeat_between_end_attempts(
@@ -4222,7 +4262,7 @@ def test_cloud_job_uses_shared_poll_loop_without_polling_for_new_jobs(
         {"node_count": 4},
         {"token": "secret-value"},
     )
-    assert isinstance(submitted[0][-1], Path)
+    assert isinstance(submitted[0][-1], CloudStaging)
     assert mock_bloodhound_api.app.state.collector_job_start_requests == [
         ("collector-job-123", b"")
     ]
@@ -4402,18 +4442,28 @@ def test_cloud_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
     assert mock_bloodhound_api.app.state.job_ended is False
 
 
-def _write_partial_graph(staging_path):
-    (staging_path / "partial.json").write_bytes(b"partial graph")
-    time.sleep(60)
+def _write_partial_graph(staging):
+    def interruptible_pipeline(extension, output_path, **kwargs):
+        output_path.mkdir(exist_ok=True)
+        (output_path / "partial.json").write_bytes(b"partial graph")
+        time.sleep(60)
+
+    scheduler_worker.dataflow.pipeline = interruptible_pipeline
+    scheduler_worker._collect_in_worker("sample", "collector-job-123", staging)
 
 
+@pytest.mark.parametrize("saved_run", [False, True])
 def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
-    mock_managed_service, mock_bloodhound_api, monkeypatch
+    mock_managed_service, mock_bloodhound_api, monkeypatch, tmp_path, saved_run
 ):
     service = mock_managed_service
     executor = ProcessPoolExecutor(max_workers=1, max_tasks_per_child=1)
     original_submit = executor.submit
     service.worker.executor = executor
+    manager = service.worker._worker_context.Manager()
+    monkeypatch.setattr(service.worker._worker_logging, "manager", manager)
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("OPENHOUND__RUNS_DIRECTORY", str(runs) if saved_run else "")
     monkeypatch.setattr(
         executor, "submit", lambda *args: original_submit(_write_partial_graph, args[-1])
     )
@@ -4426,10 +4476,11 @@ def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
         service.jobs.run_claimed_job("collector-job-123", {}, {})
         future = service.worker.future
         deadline = time.monotonic() + 10
-        staging_path = service.worker._staging_path
-        partial_graph = staging_path / "partial.json"
-        while not partial_graph.exists() and time.monotonic() < deadline:
+        staging_path = service.worker._staging.temporary
+        root = runs if saved_run else staging_path
+        while not list(root.rglob("partial.json")) and time.monotonic() < deadline:
             time.sleep(0.01)
+        (partial_graph,) = root.rglob("partial.json")
         assert partial_graph.exists()
         workers = list(executor._processes.values())
         assert workers and all(worker.is_alive() for worker in workers)
@@ -4439,6 +4490,9 @@ def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
 
         assert all(not worker.is_alive() for worker in workers)
         assert not staging_path.exists()
+        assert not partial_graph.parent.exists()
+        if saved_run:
+            assert (partial_graph.parent.parent / "run.json").is_file()
         assert future.done()
         assert service.worker.future is None
         assert service.worker.executor is not executor
@@ -4448,6 +4502,7 @@ def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
             worker.kill()
         executor.shutdown(wait=True, cancel_futures=True)
         service.worker.close()
+        manager.shutdown()
 
 
 def test_cloud_worker_failure_ends_job_failed(
@@ -5088,7 +5143,7 @@ def test_cloud_collection_stages_then_uploads_before_job_end(
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     staging_path = tmp_path / "staging"
     staging_path.mkdir()
-    result = _subprocess_collect("sample", job_id, staging_path=staging_path)
+    result = _subprocess_collect("sample", job_id, staging=CloudStaging(staging_path))
     assert result.data_files
     assert mock_bloodhound_api.app.state.managed_ingest_requests == []
     assert mock_bloodhound_api.app.state.ingested_nodes == 0
@@ -5133,7 +5188,9 @@ def test_failed_cloud_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
     monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", fail)
     with pytest.raises(CloudConfigurationError, match="check worker logs"):
         _subprocess_collect(
-            "example", "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d", staging_path=output
+            "example",
+            "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d",
+            staging=CloudStaging(output),
         )
     assert not output.exists()
 
