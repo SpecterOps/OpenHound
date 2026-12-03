@@ -46,6 +46,10 @@ class CloudJobProcessingError(RuntimeError):
     """A sanitized Cloud Collection polling failure that can be retried next poll."""
 
 
+class _UploadRetryWindowExhausted(Exception):
+    """The current staged file can no longer be uploaded."""
+
+
 @dataclass(frozen=True)
 class PreparedCloudJob:
     """Validated job and credentials for the Cloud Collection runtime.
@@ -481,13 +485,17 @@ class CloudJobs:
             raise ValueError("Cloud Collection result does not match the running job")
         if self._upload_failure is not None:
             return True
-        previously_uploaded = result.uploaded_files
         if self.status is not None and result.uploaded_files < len(result.data_files):
             self.status.transition(job_id, "uploading")
+
+        def send_file(data: BinaryIO) -> None:
+            asyncio.run(self._upload_file(job_id, data, self._upload_deadline()))
+            self._upload_retry_deadline = None
+
         try:
-            delivered = result.deliver_staged_files(
-                lambda data: asyncio.run(self._upload_file(job_id, data))
-            )
+            if result.uploaded_files < len(result.data_files):
+                self._upload_time_remaining(self._upload_deadline())
+            delivered = result.deliver_staged_files(send_file)
         except CloudClaimLost:
             raise
         except Exception as error:
@@ -501,8 +509,9 @@ class CloudJobs:
                     )
                     return True
 
-            if self._can_retry_upload(
-                made_progress=result.uploaded_files > previously_uploaded
+            if (
+                not isinstance(error, _UploadRetryWindowExhausted)
+                and time.monotonic() < self._upload_deadline()
             ):
                 raise
             self._upload_failure = (
@@ -515,15 +524,27 @@ class CloudJobs:
                 )
         return True
 
-    def _can_retry_upload(self, *, made_progress: bool) -> bool:
-        """Give each stalled file its own retry window."""
-        now = time.monotonic()
-        if self._upload_retry_deadline is None or made_progress:
-            self._upload_retry_deadline = now + _CLOUD_UPLOAD_RETRY_WINDOW_SECONDS
-        return now < self._upload_retry_deadline
+    def _upload_deadline(self) -> float:
+        if self._upload_retry_deadline is None:
+            self._upload_retry_deadline = (
+                time.monotonic() + _CLOUD_UPLOAD_RETRY_WINDOW_SECONDS
+            )
+        return self._upload_retry_deadline
 
-    async def _upload_file(self, job_id: str, data: BinaryIO) -> None:
-        check_claim = partial(self._heartbeat_if_due, job_id)
+    @staticmethod
+    def _upload_time_remaining(deadline: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _UploadRetryWindowExhausted
+        return remaining
+
+    async def _upload_file(self, job_id: str, data: BinaryIO, deadline: float) -> None:
+        def check_claim() -> None:
+            self._upload_time_remaining(deadline)
+            self._heartbeat_if_due(job_id)
+            self._upload_time_remaining(deadline)
+
+        self._upload_time_remaining(deadline)
         upload = asyncio.create_task(
             self.client.upload_staged_cloud_collector_job_data(
                 job_id, data, check_claim
@@ -532,7 +553,14 @@ class CloudJobs:
         try:
             while not upload.done():
                 check_claim()
-                await asyncio.wait({upload}, timeout=self._heartbeat_delay())
+                heartbeat_delay = self._heartbeat_delay()
+                remaining = self._upload_time_remaining(deadline)
+                timeout = (
+                    remaining
+                    if heartbeat_delay is None
+                    else min(heartbeat_delay, remaining)
+                )
+                await asyncio.wait({upload}, timeout=timeout)
             await upload
         finally:
             if not upload.done():
@@ -585,9 +613,13 @@ class CloudJobs:
         # credential refresh, claim checks, and the decision to send a retry.
         with ThreadPoolExecutor(max_workers=1) as executor:
             response = executor.submit(send)
-            while not response.done():
-                self._heartbeat_if_due(job_id)
-                wait((response,), timeout=self._heartbeat_delay())
+            try:
+                while not response.done():
+                    self._heartbeat_if_due(job_id)
+                    wait((response,), timeout=self._heartbeat_delay())
+            except CloudClaimLost:
+                response.cancel()
+                raise
             return response.result()
 
     def _abort_cloud_job(self, job_id: str) -> None:

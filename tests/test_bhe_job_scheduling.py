@@ -4056,7 +4056,7 @@ def test_stalled_upload_reports_failure_after_retry_window(
     async def upload(job_id, data, before_dispatch):
         index = result.data_files.index(Path(data.name))
         attempts.append(index)
-        if index == 2 or (index == 1 and clock.now < window):
+        if index == 2 or (index == 1 and clock.now < window - 1):
             raise BloodHoundHTTPError("raw upload error", 503)
 
     monkeypatch.setattr(
@@ -4064,12 +4064,16 @@ def test_stalled_upload_reports_failure_after_retry_window(
     )
     poll = service.jobs.drain_once if shutting_down else service.jobs.poll
     poll(300)
-    clock.now = window
+    clock.now = window - 1
     poll(300)  # The second file recovered; the third gets its own retry window.
     assert result.uploaded_files == 2
     assert state.collector_job_end_requests == []
 
-    clock.now += window
+    clock.now = window  # The second file's deadline does not apply to the third.
+    poll(300)
+    assert state.collector_job_end_requests == []
+
+    clock.now = 2 * window - 1
     poll(300)
     assert state.collector_job_end_requests == [
         {
@@ -4081,6 +4085,42 @@ def test_stalled_upload_reports_failure_after_retry_window(
         }
     ]
     assert attempts == [0, 1, 1, 2, 2]
+
+
+def test_upload_is_cancelled_at_deadline(staged_cloud_job, monkeypatch):
+    service, state, clock, result = staged_cloud_job
+    monkeypatch.setattr(cloud_jobs, "_CLOUD_UPLOAD_RETRY_WINDOW_SECONDS", 350)
+    events = []
+
+    async def upload(job_id, data, before_dispatch):
+        before_dispatch()
+        events.append("started")
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            events.append("cancelled")
+            raise
+
+    async def wait_for_upload(tasks, *, timeout):
+        await asyncio.sleep(0)
+        events.append(timeout)
+        clock.sleep(timeout)
+        return set(), tasks
+
+    monkeypatch.setattr(
+        service.client, "upload_staged_cloud_collector_job_data", upload
+    )
+    monkeypatch.setattr(asyncio, "wait", wait_for_upload)
+
+    service._poll()
+
+    assert events == ["started", 300, 50, "cancelled"]
+    assert result.uploaded_files == 0
+    assert state.collector_job_heartbeat_requests == [(result.job_id, b"")]
+    assert state.collector_job_end_requests[0]["body"] == {
+        "outcome": "failed",
+        "failure_message": "Collector data upload failed: retry window exhausted",
+    }
 
 
 def test_cleanup_retry_does_not_repeat_uploads(staged_cloud_job, monkeypatch):
@@ -4134,6 +4174,38 @@ def test_heartbeat_while_end_response_is_outstanding(
     assert len(end_requests) == 1
     assert heartbeats == ["job", "job"]
     assert service.jobs._active_job_id is None
+
+
+def test_claim_loss_cancels_queued_end_request(mock_managed_service, monkeypatch):
+    jobs = mock_managed_service.jobs
+    response = Future()
+    jobs.next_heartbeat_at = 0
+
+    class QueuedExecutor:
+        def __init__(self, *, max_workers):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def submit(self, send):
+            self.send = send
+            return response
+
+        def __exit__(self, *args):
+            if response.set_running_or_notify_cancel():
+                response.set_result(self.send())
+
+    def lose_claim(job_id):
+        raise BloodHoundHTTPError("claim lost", 404)
+
+    monkeypatch.setattr(cloud_jobs, "ThreadPoolExecutor", QueuedExecutor)
+    monkeypatch.setattr(jobs.client, "heartbeat_cloud_collector_job", lose_claim)
+
+    with pytest.raises(cloud_jobs.CloudClaimLost):
+        jobs._send_end_request("job", lambda: pytest.fail("Sent after claim loss"))
+
+    assert response.cancelled()
 
 
 @pytest.mark.parametrize("first_status", [401, 503])
@@ -4685,8 +4757,9 @@ def test_cloud_completion_fails_job_when_remaining_staged_file_disappears(
     assert not output.exists()
 
 
+@pytest.mark.parametrize("manager_unavailable", [False, True])
 def test_cloud_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
-    mock_managed_service, monkeypatch, tmp_path
+    mock_managed_service, monkeypatch, tmp_path, manager_unavailable
 ):
     service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
@@ -4701,6 +4774,15 @@ def test_cloud_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
     service.worker.job_running = job_id
     service.worker.future = future
     service.jobs.next_heartbeat_at = 300
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    class UnavailableSavedGraphs(list):
+        def __iter__(self):
+            raise BrokenPipeError("manager stopped")
+
+    saved_graphs = UnavailableSavedGraphs() if manager_unavailable else []
+    service.worker._staging = CloudStaging(staging, saved_graphs)
     clock = FakeClock()
     clock.install(monkeypatch)
     events = []
@@ -4717,7 +4799,9 @@ def test_cloud_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
         events.append("heartbeat")
         raise BloodHoundHTTPError("claim lost", 404)
 
-    monkeypatch.setattr(service.client, "upload_staged_cloud_collector_job_data", upload)
+    monkeypatch.setattr(
+        service.client, "upload_staged_cloud_collector_job_data", upload
+    )
     monkeypatch.setattr(service.client, "heartbeat_cloud_collector_job", lose_claim)
     monkeypatch.setattr(
         service.client,
@@ -4733,6 +4817,7 @@ def test_cloud_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
     assert ends == []
     assert service.worker.future is service.worker.job_running is None
     assert service.jobs.next_heartbeat_at is None
+    assert not staging.exists()
     assert not output.exists(), (
         "Claim loss must also remove partially uploaded staged data"
     )

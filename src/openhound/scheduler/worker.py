@@ -416,7 +416,12 @@ class CollectionWorker:
         if self._staging is not None:
             paths.add(self._staging.temporary)
             if claim_lost:
-                paths.update(self._staging.saved_graphs)
+                try:
+                    paths.update(self._staging.saved_graphs)
+                except Exception:  # noqa: BLE001 - manager proxy may be unavailable
+                    logger.warning(
+                        "Unable to read saved graph paths for job %s.", self.job_running
+                    )
         if result is not None and result.output_path is not None:
             paths.add(result.output_path)
         for path in paths:
