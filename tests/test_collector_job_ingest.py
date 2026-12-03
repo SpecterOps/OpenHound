@@ -9,7 +9,7 @@ import pytest
 import requests
 
 import openhound
-from openhound.core.clients import bloodhound_enterprise
+from openhound.core.clients import cloud_upload_transport
 from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound import BloodHoundHTTPError
 from openhound.core.clients.bloodhound_enterprise import BloodHoundEnterprise
@@ -22,62 +22,62 @@ def supported_package_version(monkeypatch):
     monkeypatch.setattr(openhound, "__version__", "0.3.0rc1")
 
 
-@pytest.mark.parametrize("encoding", [None, "gzip"])
-def test_upload_uses_job_endpoint_and_accepts_empty_202(monkeypatch, encoding):
+def test_upload_uses_job_endpoint_and_accepts_empty_202(monkeypatch):
     calls = []
 
-    def request(**kwargs):
-        calls.append(kwargs)
-        response = requests.Response()
-        response.status_code = 202
-        response._content = b""
-        return response
+    async def respond(transport, request):
+        calls.append(request)
+        assert await request.aread() == b"collected file"
+        return httpx2.Response(202)
 
-    monkeypatch.setattr(requests, "request", request)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", respond)
     client = BloodHoundEnterprise("key", "token-id", "https://bhe.example")
-    data = b"collected file"
-
-    client.upload_cloud_collector_job_data(JOB_ID, data, "application/json", encoding)
+    asyncio.run(
+        client.upload_cloud_collector_job_data(
+            JOB_ID, BytesIO(b"collected file"), lambda: None
+        )
+    )
 
     assert len(calls) == 1
     call = calls[0]
-    assert call["method"] == "POST"
-    assert call["url"] == (
+    assert call.method == "POST"
+    assert str(call.url) == (
         f"https://bhe.example/api/v2/collie-job-queue/{JOB_ID}/ingest"
     )
-    assert call["data"] == data
-    assert call["headers"]["Content-Type"] == "application/json"
-    assert call["headers"].get("Content-Encoding") == encoding
-    assert call["headers"]["Authorization"] == "bhesignature token-id"
-    assert call["timeout"] == (10, 120)
+    assert call.headers["Content-Type"] == "application/json"
+    assert "Content-Encoding" not in call.headers
+    assert call.headers["Authorization"] == "bhesignature token-id"
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 415, 500])
 def test_upload_propagates_endpoint_errors(monkeypatch, status):
-    def request(**kwargs):
-        response = requests.Response()
-        response.status_code = status
-        response._content = b"upload rejected"
-        return response
+    async def respond(transport, request):
+        return httpx2.Response(status, content=b"upload rejected")
 
-    monkeypatch.setattr(requests, "request", request)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", respond)
     client = BloodHoundEnterprise("key", "token-id")
 
     with pytest.raises(BloodHoundHTTPError) as error:
-        client.upload_cloud_collector_job_data(JOB_ID, b"{}", "application/json")
+        asyncio.run(
+            client.upload_cloud_collector_job_data(JOB_ID, BytesIO(b"{}"), lambda: None)
+        )
 
     assert error.value.code == status
 
 
 def test_upload_rejects_legacy_numeric_job_id_before_request(monkeypatch):
-    def unexpected_request(**kwargs):
+    async def unexpected_request(transport, request):
         raise AssertionError("Legacy jobs must not use the managed ingest endpoint")
 
-    monkeypatch.setattr(requests, "request", unexpected_request)
+    monkeypatch.setattr(
+        httpx2.AsyncHTTPTransport, "handle_async_request", unexpected_request
+    )
     client = BloodHoundEnterprise("key", "token-id")
 
     with pytest.raises(ValueError):
-        client.upload_cloud_collector_job_data("123", b"{}", "application/json")
+        asyncio.run(
+            client.upload_cloud_collector_job_data("123", BytesIO(b"{}"), lambda: None)
+        )
 
 
 def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
@@ -89,12 +89,10 @@ def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
     stream = BytesIO(content)
     calls = []
 
-    def request(**kwargs):
-        # The HMAC pass must leave the file ready for the HTTP transport.
-        assert kwargs["data"].tell() == 0
-        uploaded = kwargs["data"].read()
+    async def respond(transport, request):
+        uploaded = await request.aread()
         assert uploaded == content
-        headers = kwargs["headers"]
+        headers = request.headers
         token_key = "old-key" if not calls else "new-key"
         digest = hmac.new(token_key.encode(), None, hashlib.sha256)
         digest.update(f"POST/api/v2/collie-job-queue/{JOB_ID}/ingest".encode())
@@ -103,18 +101,15 @@ def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
         digest = hmac.new(digest.digest(), uploaded, hashlib.sha256)
         assert headers["Signature"] == base64.b64encode(digest.digest()).decode()
         calls.append(headers["Authorization"])
-        response = requests.Response()
-        response.status_code = 401 if len(calls) == 1 else 202
-        response._content = b""
-        return response
+        return httpx2.Response(401 if len(calls) == 1 else 202)
 
-    monkeypatch.setattr(requests, "request", request)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", respond)
     client = BloodHoundEnterprise(
         "old-key",
         "old-id",
         credential_refresh=lambda: BHECredentials("new-key", "new-id"),
     )
-    client.upload_cloud_collector_job_data(JOB_ID, stream)
+    asyncio.run(client.upload_cloud_collector_job_data(JOB_ID, stream, lambda: None))
     assert calls == ["bhesignature old-id", "bhesignature new-id"]
 
 
@@ -129,13 +124,14 @@ def test_staged_upload_respects_requests_proxy_selection(monkeypatch, bypass):
     )
 
     def make_client(**options):
+        assert options["timeout"] == httpx2.Timeout(120, connect=10)
         assert options["trust_env"] is False
         assert options["proxy"] == (None if bypass else proxy)
         return http
 
     monkeypatch.setattr(httpx2, "AsyncClient", make_client)
     asyncio.run(
-        client.upload_staged_cloud_collector_job_data(
+        client.upload_cloud_collector_job_data(
             str(JOB_ID), BytesIO(b"payload"), lambda: None
         )
     )
@@ -158,7 +154,7 @@ def test_cancelled_upload_waits_for_signer_before_releasing_file(monkeypatch):
 
         monkeypatch.setattr(client, "_signed_headers", sign)
         upload = asyncio.create_task(
-            client.upload_staged_cloud_collector_job_data(
+            client.upload_cloud_collector_job_data(
                 str(JOB_ID), data, lambda: pytest.fail("cancelled upload dispatched")
             )
         )
@@ -181,14 +177,16 @@ def test_staged_upload_ca_bundle_precedence(monkeypatch, tmp_path):
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
     monkeypatch.setattr(ssl, "create_default_context", lambda **kwargs: kwargs)
-    assert bloodhound_enterprise._cloud_upload_tls_verify() == {
+    assert cloud_upload_transport._cloud_upload_tls_verify() == {
         "cafile": requests.utils.DEFAULT_CA_BUNDLE_PATH
     }
     monkeypatch.setenv("CURL_CA_BUNDLE", str(tmp_path))
-    assert bloodhound_enterprise._cloud_upload_tls_verify() == {"capath": str(tmp_path)}
+    assert cloud_upload_transport._cloud_upload_tls_verify() == {
+        "capath": str(tmp_path)
+    }
     pem = str(tmp_path / "ca.pem")
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", pem)
-    assert bloodhound_enterprise._cloud_upload_tls_verify() == {"cafile": pem}
+    assert cloud_upload_transport._cloud_upload_tls_verify() == {"cafile": pem}
 
 
 @pytest.mark.parametrize(
@@ -218,7 +216,7 @@ def test_staged_upload_401_after_in_flight_rotation(
     monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: http)
     with pytest.raises(BloodHoundHTTPError) as error:
         asyncio.run(
-            client.upload_staged_cloud_collector_job_data(
+            client.upload_cloud_collector_job_data(
                 str(JOB_ID), BytesIO(b"payload"), lambda: None
             )
         )
@@ -256,7 +254,7 @@ def test_staged_upload_replays_signed_post_to_redirect_target(
     data = BytesIO(b"prefixpayload")
     data.seek(6)
     asyncio.run(
-        client.upload_staged_cloud_collector_job_data(
+        client.upload_cloud_collector_job_data(
             str(JOB_ID), data, lambda: events.append("heartbeat check")
         )
     )
@@ -289,7 +287,7 @@ def test_staged_upload_retries_401_at_redirect_target(monkeypatch):
 
     monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", respond)
     asyncio.run(
-        client.upload_staged_cloud_collector_job_data(
+        client.upload_cloud_collector_job_data(
             str(JOB_ID), BytesIO(b"payload"), lambda: None
         )
     )
@@ -324,7 +322,7 @@ def test_staged_upload_rejects_unsafe_or_excessive_redirects(
     client = BloodHoundEnterprise("key", "id", "https://bhe.example")
     with pytest.raises(BloodHoundHTTPError) as error:
         asyncio.run(
-            client.upload_staged_cloud_collector_job_data(
+            client.upload_cloud_collector_job_data(
                 str(JOB_ID), BytesIO(b"payload"), lambda: None
             )
         )

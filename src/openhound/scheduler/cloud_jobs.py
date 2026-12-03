@@ -435,10 +435,21 @@ class CloudJobs:
             return self._active_job_id is None
         except CloudClaimLost:
             self._abort_cloud_job(job_id)
-        except Exception:  # noqa: BLE001 - redact sensitive errors; retain work for retry
+        except Exception as error:  # noqa: BLE001 - retain work without logging provider content
+            action = "/end" if self._pending_end is not None else "job processing"
             logger.error(
-                "Error reporting completed Cloud Collection job%s; will retry.",
+                "Cloud Collection job %s: %s failed%s (%s); will retry %s.",
+                job_id,
+                action,
                 " during shutdown" if shutting_down else "",
+                type(error).__name__,
+                action,
+                extra={
+                    "job_id": job_id,
+                    "status_code": error.code
+                    if isinstance(error, BloodHoundHTTPError)
+                    else None,
+                },
             )
         return False
 
@@ -482,7 +493,7 @@ class CloudJobs:
         self._finish_job(job_id, failure)
 
     def _deliver_result(self, job_id: str, result: Result) -> bool:
-        """Attempt delivery and return whether this job can still be ended."""
+        """Return True when delivery is settled and the job can proceed to /end."""
         if result.job_id != job_id:
             raise ValueError("Cloud Collection result does not match the running job")
         if self._upload_failure is not None:
@@ -500,7 +511,7 @@ class CloudJobs:
             delivered = result.deliver_staged_files(send_file)
         except CloudClaimLost:
             raise
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - staging and transport failures share the per-file deadline
             if isinstance(error, BloodHoundHTTPError):
                 if error.code in (404, 409):
                     self._abort_cloud_job(job_id)
@@ -515,7 +526,21 @@ class CloudJobs:
                 not isinstance(error, _UploadRetryWindowExhausted)
                 and time.monotonic() < self._upload_deadline()
             ):
-                raise
+                reason = (
+                    f"HTTP {error.code}"
+                    if isinstance(error, BloodHoundHTTPError)
+                    else type(error).__name__
+                )
+                logger.warning(
+                    "Cloud Collection job %s: upload of file %s/%s failed (%s); "
+                    "will retry this file.",
+                    job_id,
+                    result.uploaded_files + 1,
+                    len(result.data_files),
+                    reason,
+                    extra={"job_id": job_id},
+                )
+                return False
             self._upload_failure = (
                 "Collector data upload failed: retry window exhausted"
             )
@@ -565,7 +590,7 @@ class CloudJobs:
             try:
                 async with timer:
                     await check_claim()
-                    await self.client.upload_staged_cloud_collector_job_data(
+                    await self.client.upload_cloud_collector_job_data(
                         job_id, data, check_claim
                     )
             except TimeoutError:

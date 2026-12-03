@@ -4059,9 +4059,7 @@ def test_stalled_upload_reports_failure_after_retry_window(
         if index == 2 or (index == 1 and clock.now < window - 1):
             raise BloodHoundHTTPError("raw upload error", 503)
 
-    monkeypatch.setattr(
-        service.client, "upload_staged_cloud_collector_job_data", upload
-    )
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     poll = service.jobs.drain_once if shutting_down else service.jobs.poll
     poll(300)
     clock.now = window - 1
@@ -4107,9 +4105,7 @@ def test_upload_is_cancelled_at_deadline(staged_cloud_job, monkeypatch):
         clock.sleep(timeout)
         return set(), tasks
 
-    monkeypatch.setattr(
-        service.client, "upload_staged_cloud_collector_job_data", upload
-    )
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     monkeypatch.setattr(asyncio, "wait", wait_for_upload)
 
     service._poll()
@@ -4147,7 +4143,7 @@ def test_upload_deadline_while_heartbeat_is_blocked(
         if claim_lost:
             raise BloodHoundHTTPError("claim lost", 404)
 
-    monkeypatch.setattr(jobs.client, "upload_staged_cloud_collector_job_data", upload)
+    monkeypatch.setattr(jobs.client, "upload_cloud_collector_job_data", upload)
     monkeypatch.setattr(jobs.client, "heartbeat_cloud_collector_job", heartbeat)
     expected = (
         cloud_jobs.CloudClaimLost
@@ -4720,9 +4716,7 @@ def test_shutdown_retains_staged_files_until_upload_retry(
         assert state.collector_job_end_requests == []
 
     clock.on_sleep = check_retry_state
-    monkeypatch.setattr(
-        service.client, "upload_staged_cloud_collector_job_data", upload
-    )
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     service._shutdown()
 
     first, second, third = result.data_files
@@ -4809,7 +4803,7 @@ def test_cloud_completion_fails_job_when_remaining_staged_file_disappears(
     def end(job, outcome, **kwargs):
         ends.append((job, outcome, kwargs))
 
-    monkeypatch.setattr(service.client, "upload_staged_cloud_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     monkeypatch.setattr(service.client, "end_cloud_collector_job", end)
 
     service._poll()
@@ -4867,9 +4861,7 @@ def test_cloud_poll_cleans_partial_upload_output_after_heartbeat_claim_loss(
         events.append("heartbeat")
         raise BloodHoundHTTPError("claim lost", 404)
 
-    monkeypatch.setattr(
-        service.client, "upload_staged_cloud_collector_job_data", upload
-    )
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     monkeypatch.setattr(service.client, "heartbeat_cloud_collector_job", lose_claim)
     monkeypatch.setattr(
         service.client,
@@ -4936,7 +4928,7 @@ def test_cloud_shutdown_retries_upload_across_multiple_heartbeat_intervals(
         assert mock_bloodhound_api.app.state.collector_job_end_requests == []
 
     clock.on_sleep = check_retry_state
-    monkeypatch.setattr(service.client, "upload_staged_cloud_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     monkeypatch.setattr(service.client, "heartbeat_cloud_collector_job", heartbeat)
 
     service._shutdown()
@@ -4983,7 +4975,7 @@ def test_cloud_shutdown_cleans_staged_output_when_heartbeat_loses_claim(
 
     monkeypatch.setattr(service.client, "heartbeat_cloud_collector_job", lose_claim)
     monkeypatch.setattr(
-        service.client, "upload_staged_cloud_collector_job_data", unexpected_upload
+        service.client, "upload_cloud_collector_job_data", unexpected_upload
     )
     service._shutdown()
 
@@ -5037,7 +5029,7 @@ def test_standard_shutdown_waits_for_worker_and_attempts_completion_once(
     ],
 )
 def test_cloud_completion_retries_remaining_uploads_before_ending(
-    mock_managed_service, monkeypatch, tmp_path, upload_error
+    mock_managed_service, monkeypatch, tmp_path, upload_error, caplog
 ):
     service = mock_managed_service
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
@@ -5066,11 +5058,16 @@ def test_cloud_completion_retries_remaining_uploads_before_ending(
     def end(job, outcome, **kwargs):
         calls.append((job, outcome))
 
-    monkeypatch.setattr(service.client, "upload_staged_cloud_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     monkeypatch.setattr(service.client, "end_cloud_collector_job", end)
 
-    with pytest.raises(type(upload_error)):
-        service.jobs._handle_completed_job(job_id)
+    service.jobs._handle_completed_job(job_id)
+    reason = (
+        f"HTTP {upload_error.code}"
+        if isinstance(upload_error, BloodHoundHTTPError)
+        else type(upload_error).__name__
+    )
+    assert f"upload of file 2/2 failed ({reason}); will retry this file" in caplog.text
     assert result.uploaded_files == 1
     assert service.worker.future is future
     assert service.worker.job_running == job_id
@@ -5101,9 +5098,7 @@ def test_permanent_upload_rejection_ends_failed_without_retrying_upload(
         if len(uploads) == 2:
             raise BloodHoundHTTPError("sensitive-response-body", status)
 
-    monkeypatch.setattr(
-        service.client, "upload_staged_cloud_collector_job_data", upload
-    )
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     service._poll()
 
     assert uploads == result.data_files[:2]
@@ -5147,7 +5142,7 @@ def test_upload_for_missing_or_stopped_job_aborts_without_reporting_outcome(
     def unexpected_end(*args, **kwargs):
         raise AssertionError("A missing or stopped job must not receive an outcome")
 
-    monkeypatch.setattr(service.client, "upload_staged_cloud_collector_job_data", upload)
+    monkeypatch.setattr(service.client, "upload_cloud_collector_job_data", upload)
     monkeypatch.setattr(service.client, "end_cloud_collector_job", unexpected_end)
     service.jobs._handle_completed_job(job_id)
 
@@ -5181,12 +5176,13 @@ def test_cloud_end_retry_does_not_upload_accepted_files_again(
     service.jobs.status = status
     uploads = []
     ends = []
+
     async def upload(job, data, before_dispatch):
         uploads.append(data.read())
 
     monkeypatch.setattr(
         service.client,
-        "upload_staged_cloud_collector_job_data",
+        "upload_cloud_collector_job_data",
         upload,
     )
 
@@ -5235,7 +5231,7 @@ def test_cloud_collection_failure_ends_failed_without_upload(
         raise AssertionError("Failed collections must not upload")
 
     monkeypatch.setattr(
-        service.client, "upload_staged_cloud_collector_job_data", unexpected_upload
+        service.client, "upload_cloud_collector_job_data", unexpected_upload
     )
     service.jobs._handle_completed_job(job_id)
     assert ends[0][0] == (str(job_id), CloudCollectorJobOutcome.FAILED)

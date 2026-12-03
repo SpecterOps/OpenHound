@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import gzip
 import hashlib
@@ -8,7 +7,6 @@ import logging
 import math
 import os
 import socket
-import ssl
 import time
 from collections.abc import Awaitable, Callable
 from enum import Enum
@@ -19,13 +17,16 @@ from uuid import UUID
 
 import httpx2
 import requests
-from requests.utils import DEFAULT_CA_BUNDLE_PATH
 
 from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound import (
     BloodHound,
     BloodHoundHTTPError,
     RequestDispatcher,
+)
+from openhound.core.clients.cloud_upload_transport import (
+    create_cloud_upload_client,
+    sign_upload_headers_async,
 )
 from openhound.core.clients.models.jobs import (
     ArtifactUploadSession,
@@ -86,18 +87,6 @@ def _safe_cloud_collection_request_error(error: Exception) -> Exception:
     if isinstance(error, requests.RequestException):
         return type(error)("Cloud Collection request failed")
     return RuntimeError("Cloud Collection request failed")
-
-
-def _cloud_upload_tls_verify() -> ssl.SSLContext:
-    """Honor the CA bundle used by requests for the other BHE endpoints."""
-    bundle = (
-        os.environ.get("REQUESTS_CA_BUNDLE")
-        or os.environ.get("CURL_CA_BUNDLE")
-        or DEFAULT_CA_BUNDLE_PATH
-    )
-    if os.path.isdir(bundle):
-        return ssl.create_default_context(capath=bundle)
-    return ssl.create_default_context(cafile=bundle)
 
 
 class BloodHoundEnterprise(BloodHound):
@@ -289,36 +278,18 @@ class BloodHoundEnterprise(BloodHound):
             ),
         )
 
-    def upload_cloud_collector_job_data(
+    async def upload_cloud_collector_job_data(
         self,
-        collector_job_id: UUID | str,
-        data: bytes | BinaryIO,
-        content_type: str = "application/json",
-        content_encoding: str | None = None,
-    ) -> None:
-        """Upload one data file for a running job before reporting its outcome.
-
-        Media type and encoding must match the supplied file.
-        """
-        headers = {"Content-Type": content_type}
-        if content_encoding is not None:
-            headers["Content-Encoding"] = content_encoding
-        self.request(
-            method="POST",
-            path=self._cloud_upload_path(collector_job_id),
-            body=data,
-            extra_headers=headers,
-            timeout=(10, 120),
-        )
-
-    async def upload_staged_cloud_collector_job_data(
-        self,
-        job_id: str,
+        job_id: UUID | str,
         data: BinaryIO,
         before_dispatch: Callable[[], Awaitable[None] | None],
     ) -> None:
-        """Stream a staged file with a cancellable transport and one 401 retry."""
-        path = self._cloud_upload_path(job_id)
+        """Send one staged file, checking the claim after signing each POST.
+
+        A heartbeat can rotate credentials while the file is being signed or sent.
+        Re-sign with those credentials before spending the upload's one 401 refresh.
+        """
+        path = f"/api/v2/collie-job-queue/{UUID(str(job_id))}/ingest"
         url = httpx2.URL(self.base_uri + path)
         position = data.tell()
         length = data.seek(0, os.SEEK_END) - position
@@ -332,37 +303,15 @@ class BloodHoundEnterprise(BloodHound):
             if inspect.isawaitable(check):
                 await check
 
-        proxy = requests.utils.select_proxy(
-            str(url), requests.utils.get_environ_proxies(str(url))
-        )
-        if proxy:
-            proxy = requests.utils.prepend_scheme_if_needed(proxy, "http")
-        async with httpx2.AsyncClient(
-            timeout=httpx2.Timeout(120, connect=10),
-            verify=_cloud_upload_tls_verify(),
-            proxy=proxy,
-            trust_env=False,
-        ) as http:
+        async with create_cloud_upload_client(url) as http:
             refreshed = False
             redirects = 0
             while True:
                 data.seek(position)
                 credentials = self.token_id, self.token_key
-                signing = asyncio.create_task(
-                    asyncio.to_thread(self._signed_headers, "POST", path, data)
+                headers = await sign_upload_headers_async(
+                    self._signed_headers, path, data
                 )
-                try:
-                    headers = await asyncio.shield(signing)
-                except asyncio.CancelledError:
-                    # The caller closes data on return. A timeout and a lost claim
-                    # can both cancel this task while the signing thread is reading.
-                    while not signing.done():
-                        try:
-                            await asyncio.wait({signing})
-                        except asyncio.CancelledError:
-                            continue
-                    signing.exception()
-                    raise
                 headers["Content-Length"] = str(length)
                 await check_claim()
                 if credentials != (self.token_id, self.token_key):
@@ -389,10 +338,6 @@ class BloodHoundEnterprise(BloodHound):
                 raise BloodHoundHTTPError(
                     "Cloud Collection upload failed", response.status_code
                 )
-
-    @staticmethod
-    def _cloud_upload_path(job_id: UUID | str) -> str:
-        return f"/api/v2/collie-job-queue/{UUID(str(job_id))}/ingest"
 
     @staticmethod
     def _staged_upload_redirect(response: httpx2.Response) -> httpx2.URL | None:
