@@ -29,6 +29,9 @@ from openhound.scheduler.worker import CollectionWorker, Result
 logger = logging.getLogger("openhound.scheduler.service")
 
 _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS = 60
+# Each call to /end already retries transient failures. Allow one more poll
+# to reconcile an ambiguous outcome before leaving recovery to BHE.
+_CLOUD_JOB_END_MAX_POLLS = 2
 HEARTBEAT_INTERVAL = 300  # seconds between renewals of a running claim
 
 
@@ -77,7 +80,7 @@ class CloudJobs:
         self._pending_cloud_failure_summary = "Credential document is invalid"
         self._drain_deadline: float | None = None
         self._upload_failure: str | None = None
-        self._end_acknowledged = False
+        self._end_polls_remaining = _CLOUD_JOB_END_MAX_POLLS
         self.next_heartbeat_at: float | None = None
 
     def on_start(self) -> None:
@@ -428,13 +431,27 @@ class CloudJobs:
 
     def _handle_completed_job(self, job_id: str) -> None:
         result, failure = self.worker.completed_result()
-        if not self._end_acknowledged:
+        if self._end_polls_remaining:
             if result is not None and result.output_path is not None:
                 if not self._deliver_result(job_id, result):
                     return
                 failure = self._upload_failure
-            self._end_job(job_id, failure)
-            self._end_acknowledged = True
+            try:
+                self._end_job(job_id, failure)
+            except CloudClaimLost:
+                raise
+            except Exception:
+                self._end_polls_remaining -= 1
+                if self._end_polls_remaining:
+                    raise
+                self.next_heartbeat_at = None
+                logger.warning(
+                    "Cloud Collection job %s end retries exhausted; "
+                    "releasing local state with BHE outcome unconfirmed.",
+                    job_id,
+                )
+            else:
+                self._end_polls_remaining = 0
         try:
             self.worker.release(result)
         finally:
@@ -457,7 +474,7 @@ class CloudJobs:
             if error.code in (404, 409):
                 self._abort_cloud_job(job_id)
                 return False
-            if error.code not in (400, 401, 403, 415):
+            if error.code not in (307, 308, 400, 401, 403, 415):
                 raise
             # Retain the failure across polls if reporting it fails.
             # Response bodies can contain sensitive collected data.
@@ -489,7 +506,7 @@ class CloudJobs:
     def _clear_active_job(self, job_id: str) -> None:
         self.next_heartbeat_at = None
         self._upload_failure = None
-        self._end_acknowledged = False
+        self._end_polls_remaining = _CLOUD_JOB_END_MAX_POLLS
         if self.status is not None:
             self.status.release(job_id)
 

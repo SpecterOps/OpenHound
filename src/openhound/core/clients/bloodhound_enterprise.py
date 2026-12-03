@@ -17,6 +17,7 @@ from uuid import UUID
 
 import httpx2
 import requests
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
 
 from openhound.core.clients.bhe_credentials import BHECredentials
 from openhound.core.clients.bloodhound import BloodHound, BloodHoundHTTPError
@@ -81,11 +82,13 @@ def _safe_cloud_collection_request_error(error: Exception) -> Exception:
     return RuntimeError("Cloud Collection request failed")
 
 
-def _cloud_upload_tls_verify() -> ssl.SSLContext | bool:
+def _cloud_upload_tls_verify() -> ssl.SSLContext:
     """Honor the CA bundle used by requests for the other BHE endpoints."""
-    bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
-    if not bundle:
-        return True
+    bundle = (
+        os.environ.get("REQUESTS_CA_BUNDLE")
+        or os.environ.get("CURL_CA_BUNDLE")
+        or DEFAULT_CA_BUNDLE_PATH
+    )
     if os.path.isdir(bundle):
         return ssl.create_default_context(capath=bundle)
     return ssl.create_default_context(cafile=bundle)
@@ -345,13 +348,13 @@ class BloodHoundEnterprise(BloodHound):
                     path = url.raw_path.decode("ascii")
                     redirects += 1
                     continue
-                if (
-                    response.status_code == 401
-                    and not refreshed
-                    and self._refresh_credentials()
-                ):
-                    refreshed = True
-                    continue
+                if response.status_code == 401:
+                    if credentials != (self.token_id, self.token_key):
+                        # A heartbeat rotated credentials while the POST was in flight.
+                        continue
+                    if not refreshed and self._refresh_credentials():
+                        refreshed = True
+                        continue
                 raise BloodHoundHTTPError(
                     "Cloud Collection upload failed", response.status_code
                 )

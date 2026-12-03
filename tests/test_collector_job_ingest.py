@@ -121,12 +121,49 @@ def test_staged_upload_ca_bundle_precedence(monkeypatch, tmp_path):
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
     monkeypatch.setattr(ssl, "create_default_context", lambda **kwargs: kwargs)
-    assert bloodhound_enterprise._cloud_upload_tls_verify() is True
+    assert bloodhound_enterprise._cloud_upload_tls_verify() == {
+        "cafile": requests.utils.DEFAULT_CA_BUNDLE_PATH
+    }
     monkeypatch.setenv("CURL_CA_BUNDLE", str(tmp_path))
     assert bloodhound_enterprise._cloud_upload_tls_verify() == {"capath": str(tmp_path)}
     pem = str(tmp_path / "ca.pem")
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", pem)
     assert bloodhound_enterprise._cloud_upload_tls_verify() == {"cafile": pem}
+
+
+@pytest.mark.parametrize(
+    ("rotation_on_post", "expected"),
+    [
+        (1, ["initial", "rotated", "refreshed"]),
+        (2, ["initial", "refreshed", "rotated"]),
+    ],
+)
+def test_staged_upload_401_after_in_flight_rotation(
+    monkeypatch, rotation_on_post, expected
+):
+    credentials = iter([BHECredentials("refreshed-key", "refreshed")])
+    client = BloodHoundEnterprise(
+        "initial-key", "initial", credential_refresh=lambda: next(credentials)
+    )
+    posts = []
+
+    async def respond(request):
+        assert await request.aread() == b"payload"
+        posts.append(request.headers["Authorization"])
+        if len(posts) == rotation_on_post:
+            client.token_id, client.token_key = "rotated", "rotated-key"
+        return httpx2.Response(401)
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: http)
+    with pytest.raises(BloodHoundHTTPError) as error:
+        asyncio.run(
+            client.upload_staged_cloud_collector_job_data(
+                str(JOB_ID), BytesIO(b"payload"), lambda: None
+            )
+        )
+    assert error.value.code == 401
+    assert posts == [f"bhesignature {token}" for token in expected]
 
 
 @pytest.mark.parametrize("redirect_status", [307, 308])

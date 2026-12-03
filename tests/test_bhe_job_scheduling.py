@@ -4056,6 +4056,31 @@ def test_heartbeat_between_end_attempts(
     assert service.jobs.next_heartbeat_at is None
 
 
+@pytest.mark.parametrize("shutting_down", [False, True])
+def test_exhausted_end_retries_release_completed_job(
+    staged_cloud_job, monkeypatch, shutting_down
+):
+    service, state, clock, result = staged_cloud_job
+    monkeypatch.setattr(bloodhound_enterprise, "time", clock)
+    attempts = bloodhound_enterprise.CLOUD_JOB_END_MAX_ATTEMPTS
+    state.collector_job_end_statuses = [503] * (2 * attempts)
+    service._poll()
+    assert len(state.collector_job_end_requests) == attempts
+    assert result.output_path.exists()
+
+    clock.now = service.jobs.next_heartbeat_at
+    if shutting_down:
+        assert service.jobs.drain_once(1200) is None
+    else:
+        service._poll()
+    assert len(state.collector_job_end_requests) == 2 * attempts
+    assert state.collector_job_heartbeat_requests == [(result.job_id, b"")]
+    assert state.managed_ingest_requests == [result.job_id] * len(result.data_files)
+    assert service.jobs.next_heartbeat_at is None
+    assert service.worker.job_running is None
+    assert not result.output_path.exists()
+
+
 def test_acknowledged_end_stops_renewal_before_local_cleanup(
     staged_cloud_job, monkeypatch
 ):
@@ -4797,7 +4822,7 @@ def test_cloud_completion_retries_remaining_uploads_before_ending(
     assert status.snapshot()["available_slots"] == 1
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 415])
+@pytest.mark.parametrize("status", [307, 308, 400, 401, 403, 415])
 @pytest.mark.parametrize("retry_end", [False, True])
 def test_permanent_upload_rejection_ends_failed_without_retrying_upload(
     mock_managed_service, monkeypatch, tmp_path, caplog, status, retry_end
