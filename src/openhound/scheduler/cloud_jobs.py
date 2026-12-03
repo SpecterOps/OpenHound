@@ -29,6 +29,9 @@ from openhound.scheduler.worker import CollectionWorker, Result
 logger = logging.getLogger("openhound.scheduler.service")
 
 _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS = 60
+# Allow a transient ingest outage to span several renewals, but stop renewing
+# indefinitely when repeated attempts cannot get past the same staged file.
+_CLOUD_UPLOAD_RETRY_WINDOW_SECONDS = 30 * 60
 # Each call to /end already retries transient failures. Allow one more poll
 # to reconcile an ambiguous outcome before leaving recovery to BHE.
 _CLOUD_JOB_END_MAX_POLLS = 2
@@ -80,6 +83,7 @@ class CloudJobs:
         self._pending_cloud_failure_summary = "Credential document is invalid"
         self._drain_deadline: float | None = None
         self._upload_failure: str | None = None
+        self._upload_retry_deadline: float | None = None
         self._end_polls_remaining = _CLOUD_JOB_END_MAX_POLLS
         self.next_heartbeat_at: float | None = None
 
@@ -464,21 +468,37 @@ class CloudJobs:
             raise ValueError("Cloud Collection result does not match the running job")
         if self._upload_failure is not None:
             return True
+        previously_uploaded = result.uploaded_files
         if self.status is not None and result.uploaded_files < len(result.data_files):
             self.status.transition(job_id, "uploading")
         try:
             delivered = result.deliver_staged_files(
                 lambda data: asyncio.run(self._upload_file(job_id, data))
             )
-        except BloodHoundHTTPError as error:
-            if error.code in (404, 409):
-                self._abort_cloud_job(job_id)
-                return False
-            if error.code not in (307, 308, 400, 401, 403, 415):
+        except CloudClaimLost:
+            raise
+        except Exception as error:
+            if isinstance(error, BloodHoundHTTPError):
+                if error.code in (404, 409):
+                    self._abort_cloud_job(job_id)
+                    return False
+                if error.code in (307, 308, 400, 401, 403, 415):
+                    self._upload_failure = (
+                        f"Collector data upload rejected (HTTP {error.code})"
+                    )
+                    return True
+
+            now = time.monotonic()
+            if (
+                self._upload_retry_deadline is None
+                or result.uploaded_files > previously_uploaded
+            ):
+                self._upload_retry_deadline = now + _CLOUD_UPLOAD_RETRY_WINDOW_SECONDS
+            if now < self._upload_retry_deadline:
                 raise
-            # Retain the failure across polls if reporting it fails.
-            # Response bodies can contain sensitive collected data.
-            self._upload_failure = f"Collector data upload rejected (HTTP {error.code})"
+            self._upload_failure = (
+                "Collector data upload failed: retry window exhausted"
+            )
         else:
             if not delivered:
                 self._upload_failure = (
@@ -506,6 +526,7 @@ class CloudJobs:
     def _clear_active_job(self, job_id: str) -> None:
         self.next_heartbeat_at = None
         self._upload_failure = None
+        self._upload_retry_deadline = None
         self._end_polls_remaining = _CLOUD_JOB_END_MAX_POLLS
         if self.status is not None:
             self.status.release(job_id)

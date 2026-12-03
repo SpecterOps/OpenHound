@@ -4025,6 +4025,54 @@ def test_staged_file_error_does_not_stall_renewal(staged_cloud_job):
     assert state.collector_job_end_requests == []
 
 
+@pytest.mark.parametrize("shutting_down", [False, True], ids=["poll", "shutdown"])
+def test_stalled_upload_reports_failure_after_retry_window(
+    staged_cloud_job, monkeypatch, shutting_down
+):
+    service, state, clock, result = staged_cloud_job
+    monkeypatch.setattr(bloodhound_enterprise, "time", clock)
+    window = cloud_jobs._CLOUD_UPLOAD_RETRY_WINDOW_SECONDS
+    attempts = []
+
+    async def upload(job_id, data, before_dispatch):
+        index = result.data_files.index(Path(data.name))
+        attempts.append(index)
+        if index == 2 or (index == 1 and clock.now < window):
+            raise BloodHoundHTTPError("raw upload error", 503)
+
+    monkeypatch.setattr(
+        service.client, "upload_staged_cloud_collector_job_data", upload
+    )
+    poll = service.jobs.drain_once if shutting_down else service.jobs.poll
+    poll(300)
+    clock.now = window
+    poll(300)  # The second file recovered; the third gets its own retry window.
+    assert result.uploaded_files == 2
+    assert state.collector_job_end_requests == []
+
+    clock.now += window
+    end_attempts = bloodhound_enterprise.CLOUD_JOB_END_MAX_ATTEMPTS
+    state.collector_job_end_statuses = [503] * end_attempts
+    poll(300)
+    assert len(state.collector_job_end_requests) == end_attempts
+    assert result.output_path.exists()
+    poll(300)
+    assert state.collector_job_end_requests == [
+        {
+            "job_id": result.job_id,
+            "body": {
+                "outcome": "failed",
+                "failure_message": "Collector data upload failed: retry window exhausted",
+            },
+        }
+    ] * (end_attempts + 1)
+    assert attempts == [0, 1, 1, 2, 2]
+    assert state.collector_job_heartbeat_requests == [(result.job_id, b"")] * 2
+    assert service.jobs.next_heartbeat_at is None
+    assert service.worker.job_running is None
+    assert not result.output_path.exists()
+
+
 @pytest.mark.parametrize("first_status", [401, 503])
 @pytest.mark.parametrize("cancel", [False, True], ids=["heartbeat-503", "claim-lost"])
 def test_heartbeat_between_end_attempts(
