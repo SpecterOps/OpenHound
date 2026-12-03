@@ -581,7 +581,7 @@ class CloudJobs:
             "Cloud Collection job %s claim lost; stopping collection.", job_id
         )
         try:
-            if self.worker.job_running is not None:
+            if self.worker.future is not None:
                 self.worker.abort()
         finally:
             self._clear_active_job(job_id)
