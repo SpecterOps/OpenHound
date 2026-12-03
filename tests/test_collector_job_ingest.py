@@ -114,10 +114,17 @@ def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
 
 
 @pytest.mark.parametrize("bypass", [False, True])
-def test_staged_upload_respects_requests_proxy_selection(monkeypatch, bypass):
-    proxy = "http://proxy.example:3128"
+@pytest.mark.parametrize("proxy_scheme", ["http", "https"])
+def test_staged_upload_respects_requests_proxy_selection(
+    monkeypatch, bypass, proxy_scheme
+):
+    proxy = f"{proxy_scheme}://proxy.example:3128"
     monkeypatch.setenv("https_proxy", proxy)
     monkeypatch.setenv("no_proxy", ".bhe.example" if bypass else ".other.example")
+    tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    monkeypatch.setattr(
+        cloud_upload_transport, "_cloud_upload_tls_verify", lambda: tls_context
+    )
     client = BloodHoundEnterprise("key", "id", "https://bhe.example")
     http = httpx2.AsyncClient(
         transport=httpx2.MockTransport(lambda request: httpx2.Response(202))
@@ -126,7 +133,16 @@ def test_staged_upload_respects_requests_proxy_selection(monkeypatch, bypass):
     def make_client(**options):
         assert options["timeout"] == httpx2.Timeout(120, connect=10)
         assert options["trust_env"] is False
-        assert options["proxy"] == (None if bypass else proxy)
+        assert options["verify"] is tls_context
+        configured_proxy = options["proxy"]
+        if bypass:
+            assert configured_proxy is None
+        elif proxy_scheme == "https":
+            assert isinstance(configured_proxy, httpx2.Proxy)
+            assert configured_proxy.url == httpx2.URL(proxy)
+            assert configured_proxy.ssl_context is tls_context
+        else:
+            assert configured_proxy == proxy
         return http
 
     monkeypatch.setattr(httpx2, "AsyncClient", make_client)

@@ -23,14 +23,19 @@ def _cloud_upload_tls_verify() -> ssl.SSLContext:
 
 def create_cloud_upload_client(url: httpx2.URL) -> httpx2.AsyncClient:
     """Use Requests' proxy and NO_PROXY selection for the upload destination."""
-    proxy = requests.utils.select_proxy(
+    tls_context = _cloud_upload_tls_verify()
+    proxy_url = requests.utils.select_proxy(
         str(url), requests.utils.get_environ_proxies(str(url))
     )
-    if proxy:
-        proxy = requests.utils.prepend_scheme_if_needed(proxy, "http")
+    if proxy_url:
+        proxy_url = requests.utils.prepend_scheme_if_needed(proxy_url, "http")
+    proxy: str | httpx2.Proxy | None = proxy_url
+    if proxy_url and httpx2.URL(proxy_url).scheme == "https":
+        # Verify the proxy's TLS connection before opening the tunnel to BHE.
+        proxy = httpx2.Proxy(proxy_url, ssl_context=tls_context)
     return httpx2.AsyncClient(
         timeout=httpx2.Timeout(120, connect=10),
-        verify=_cloud_upload_tls_verify(),
+        verify=tls_context,
         proxy=proxy,
         trust_env=False,
     )
