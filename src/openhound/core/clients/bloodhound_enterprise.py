@@ -1,6 +1,7 @@
 import base64
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -8,7 +9,7 @@ import os
 import socket
 import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
@@ -310,7 +311,10 @@ class BloodHoundEnterprise(BloodHound):
         )
 
     async def upload_staged_cloud_collector_job_data(
-        self, job_id: str, data: BinaryIO, before_dispatch: Callable[[], None]
+        self,
+        job_id: str,
+        data: BinaryIO,
+        before_dispatch: Callable[[], Awaitable[None] | None],
     ) -> None:
         """Stream a staged file with a cancellable transport and one 401 retry."""
         path = self._cloud_upload_path(job_id)
@@ -322,6 +326,11 @@ class BloodHoundEnterprise(BloodHound):
             while chunk := data.read(1024 * 1024):
                 yield chunk
 
+        async def check_claim() -> None:
+            check = before_dispatch()
+            if inspect.isawaitable(check):
+                await check
+
         async with httpx2.AsyncClient(
             timeout=httpx2.Timeout(120, connect=10), verify=_cloud_upload_tls_verify()
         ) as http:
@@ -332,7 +341,7 @@ class BloodHoundEnterprise(BloodHound):
                 credentials = self.token_id, self.token_key
                 headers = self._signed_headers("POST", path, data)
                 headers["Content-Length"] = str(length)
-                before_dispatch()
+                await check_claim()
                 if credentials != (self.token_id, self.token_key):
                     # The heartbeat refreshed credentials after we signed this file.
                     continue
@@ -346,6 +355,8 @@ class BloodHoundEnterprise(BloodHound):
                     redirects += 1
                     continue
                 if response.status_code == 401:
+                    # Finish any concurrent heartbeat refresh before rotating here.
+                    await check_claim()
                     if credentials != (self.token_id, self.token_key):
                         # A heartbeat rotated credentials while the POST was in flight.
                         continue

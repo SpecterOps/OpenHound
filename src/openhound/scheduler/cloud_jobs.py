@@ -539,20 +539,44 @@ class CloudJobs:
         return remaining
 
     async def _upload_file(self, job_id: str, data: BinaryIO, deadline: float) -> None:
-        def check_claim() -> None:
+        heartbeat: asyncio.Task[None] | None = None
+
+        async def renew_if_due() -> None:
+            nonlocal heartbeat
+            if (heartbeat is None or heartbeat.done()) and self._heartbeat_delay() == 0:
+                if heartbeat is not None:
+                    heartbeat.result()  # Propagate a lost claim before starting another renewal.
+                heartbeat = asyncio.create_task(
+                    asyncio.to_thread(self._heartbeat_if_due, job_id)
+                )
+            if heartbeat is not None:
+                await asyncio.shield(heartbeat)
+
+        async def check_claim() -> None:
             self._upload_time_remaining(deadline)
-            self._heartbeat_if_due(job_id)
+            await renew_if_due()
             self._upload_time_remaining(deadline)
 
-        self._upload_time_remaining(deadline)
-        upload = asyncio.create_task(
-            self.client.upload_staged_cloud_collector_job_data(
-                job_id, data, check_claim
-            )
-        )
+        async def send() -> None:
+            # The transport owns its timeout even while the monitor awaits a renewal.
+            timer = asyncio.timeout(self._upload_time_remaining(deadline))
+            try:
+                async with timer:
+                    await check_claim()
+                    await self.client.upload_staged_cloud_collector_job_data(
+                        job_id, data, check_claim
+                    )
+            except TimeoutError:
+                if timer.expired():
+                    raise _UploadRetryWindowExhausted from None
+                raise
+
+        upload = asyncio.create_task(send())
         try:
             while not upload.done():
-                check_claim()
+                await renew_if_due()
+                if upload.done():
+                    break
                 heartbeat_delay = self._heartbeat_delay()
                 remaining = self._upload_time_remaining(deadline)
                 timeout = (
@@ -565,7 +589,11 @@ class CloudJobs:
         finally:
             if not upload.done():
                 upload.cancel()
-                await asyncio.gather(upload, return_exceptions=True)
+            await asyncio.gather(upload, return_exceptions=True)
+            # A cancelled upload must not leave a renewal changing credentials or
+            # reporting claim loss after the scheduler has finalized this job.
+            if heartbeat is not None:
+                await heartbeat
 
     def _finish_job(self, job_id: str, failure: str | None) -> None:
         self._pending_end = PendingCloudEnd(job_id, failure)

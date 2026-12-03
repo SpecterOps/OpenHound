@@ -4093,7 +4093,7 @@ def test_upload_is_cancelled_at_deadline(staged_cloud_job, monkeypatch):
     events = []
 
     async def upload(job_id, data, before_dispatch):
-        before_dispatch()
+        await before_dispatch()
         events.append("started")
         try:
             await asyncio.Future()
@@ -4121,6 +4121,54 @@ def test_upload_is_cancelled_at_deadline(staged_cloud_job, monkeypatch):
         "outcome": "failed",
         "failure_message": "Collector data upload failed: retry window exhausted",
     }
+
+
+@pytest.mark.parametrize("claim_lost", [False, True])
+def test_upload_deadline_while_heartbeat_is_blocked(
+    mock_managed_service, tmp_path, monkeypatch, claim_lost
+):
+    jobs = mock_managed_service.jobs
+    cancelled = threading.Event()
+    events = []
+
+    async def upload(job_id, data, before_dispatch):
+        await before_dispatch()
+        events.append("dispatched")
+        try:
+            await asyncio.Future()
+        finally:
+            events.append("cancelled")
+            cancelled.set()
+
+    def heartbeat(job_id):
+        events.append("renewing")
+        if cancelled.wait(timeout=2):
+            events.append("renewal finished after cancellation")
+        if claim_lost:
+            raise BloodHoundHTTPError("claim lost", 404)
+
+    monkeypatch.setattr(jobs.client, "upload_staged_cloud_collector_job_data", upload)
+    monkeypatch.setattr(jobs.client, "heartbeat_cloud_collector_job", heartbeat)
+    expected = (
+        cloud_jobs.CloudClaimLost
+        if claim_lost
+        else cloud_jobs._UploadRetryWindowExhausted
+    )
+    with (tmp_path / "graph.json").open("w+b") as data:
+
+        async def run():
+            now = time.monotonic()
+            jobs.next_heartbeat_at = now + 0.03
+            await jobs._upload_file("job", data, now + 0.25)
+
+        with pytest.raises(expected):
+            asyncio.run(run())
+    assert events == [
+        "dispatched",
+        "renewing",
+        "cancelled",
+        "renewal finished after cancellation",
+    ]
 
 
 def test_cleanup_retry_does_not_repeat_uploads(staged_cloud_job, monkeypatch):
