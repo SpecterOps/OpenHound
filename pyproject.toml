@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "alive-progress>=3.3.0",
-    "dlt==1.26.0",
+    "dlt[deltalake]==1.31.0",
     "duckdb==1.5.2",
     "griffe>=1.15.0",
     "griffe-fieldz>=0.5.0",
@@ -79,7 +79,7 @@ dev = [
     "pre-commit>=4.5.1",
     "virtualenv>=21.15.1",
     "pytest>=9.0.1",
-    "marimo>=0.23.5",
+    "marimo>=0.26.0",
     "altair>=6.1.0",
     "fastapi>=0.136.1",
     "zensical>=0.0.40",

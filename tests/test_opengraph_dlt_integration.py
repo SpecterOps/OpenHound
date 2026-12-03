@@ -104,6 +104,7 @@ def test_opengraph_dlt_batches_across_rows_and_flushes_per_input_file(
         opengraph(
             [GraphResource(table="assets", model=_RawEdgeAsset)],
             bucket_url=str(tmp_path / "raw"),
+            glob="**/*.jsonl.gz",
             lookup=None,
             batch_size=150,
         )
@@ -163,6 +164,7 @@ def test_opengraph_dlt_keeps_multiple_graph_resources_isolated(monkeypatch, tmp_
                 GraphResource(table="second", model=_SecondRawEdgeAsset),
             ],
             bucket_url=str(raw_root),
+            glob="**/*.jsonl.gz",
             lookup=None,
             batch_size=2,
         )
@@ -256,6 +258,7 @@ def test_opengraph_dlt_boundary_cases(
         opengraph(
             [GraphResource(table="assets", model=_VariableEdgeAsset)],
             bucket_url=str(tmp_path / "raw"),
+            glob="**/*.jsonl.gz",
             lookup=None,
             batch_size=batch_size,
         )
@@ -310,6 +313,7 @@ def test_opengraph_file_destination_retries_staged_load_without_duplicates(
     source = opengraph(
         [GraphResource(table="assets", model=_RawEdgeAsset)],
         bucket_url=str(tmp_path / "raw"),
+        glob="**/*.jsonl.gz",
         lookup=None,
         batch_size=150,
     )
@@ -383,6 +387,7 @@ def test_opengraph_file_destination_cold_restart_resumes_pending_job(tmp_path):
                         opengraph(
                             [GraphResource(table="assets", model=Asset)],
                             bucket_url=os.environ["RAW_ROOT"],
+                            glob="**/*.jsonl.gz",
                             lookup=None,
                             batch_size=3,
                         )
