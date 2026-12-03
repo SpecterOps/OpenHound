@@ -32,6 +32,7 @@ from openhound.scheduler.worker import CollectionWorker, Result
 logger = logging.getLogger("openhound.scheduler.service")
 
 _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS = 60
+_CLOUD_END_MAX_BATCHES = 4
 # Allow a transient ingest outage to span several renewals, but stop renewing
 # indefinitely when repeated attempts cannot get past the same staged file.
 _CLOUD_UPLOAD_RETRY_WINDOW_SECONDS = 30 * 60
@@ -70,6 +71,7 @@ class PendingCloudEnd:
     failure_message: str | None
     retry_at: float = 0
     retry_delay: float = 30
+    failed_batches: int = 0
 
 
 class CloudJobs:
@@ -610,9 +612,16 @@ class CloudJobs:
                 pending.job_id,
             )
         except Exception:
-            pending.retry_at = time.monotonic() + pending.retry_delay
-            pending.retry_delay = min(2 * pending.retry_delay, HEARTBEAT_INTERVAL)
-            raise
+            pending.failed_batches += 1
+            if pending.failed_batches < _CLOUD_END_MAX_BATCHES:
+                pending.retry_at = time.monotonic() + pending.retry_delay
+                pending.retry_delay = min(2 * pending.retry_delay, HEARTBEAT_INTERVAL)
+                raise
+            logger.error(
+                "Cloud Collection job %s exhausted completion retries; "
+                "BHE outcome is unconfirmed. Releasing the slot.",
+                pending.job_id,
+            )
         self._clear_active_job(pending.job_id)
 
     def _end_job(self, job_id: str, failure_message: str | None) -> None:

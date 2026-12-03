@@ -1,5 +1,6 @@
 import asyncio
 import ssl
+import threading
 from io import BytesIO
 from uuid import UUID
 
@@ -115,6 +116,65 @@ def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
     )
     client.upload_cloud_collector_job_data(JOB_ID, stream)
     assert calls == ["bhesignature old-id", "bhesignature new-id"]
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_staged_upload_respects_requests_proxy_selection(monkeypatch, bypass):
+    proxy = "http://proxy.example:3128"
+    monkeypatch.setenv("https_proxy", proxy)
+    monkeypatch.setenv("no_proxy", ".bhe.example" if bypass else ".other.example")
+    client = BloodHoundEnterprise("key", "id", "https://bhe.example")
+    http = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda request: httpx2.Response(202))
+    )
+
+    def make_client(**options):
+        assert options["trust_env"] is False
+        assert options["proxy"] == (None if bypass else proxy)
+        return http
+
+    monkeypatch.setattr(httpx2, "AsyncClient", make_client)
+    asyncio.run(
+        client.upload_staged_cloud_collector_job_data(
+            str(JOB_ID), BytesIO(b"payload"), lambda: None
+        )
+    )
+
+
+def test_cancelled_upload_waits_for_signer_before_releasing_file(monkeypatch):
+    client = BloodHoundEnterprise("key", "id")
+    resume = threading.Event()
+    data = BytesIO(b"payload")
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def sign(method, path, body):
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(3)
+            assert body.read() == b"payload"
+            return {}
+
+        monkeypatch.setattr(client, "_signed_headers", sign)
+        upload = asyncio.create_task(
+            client.upload_staged_cloud_collector_job_data(
+                str(JOB_ID), data, lambda: pytest.fail("cancelled upload dispatched")
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            for _ in range(2):
+                upload.cancel()
+                await asyncio.sleep(0)
+                assert not upload.done()
+        finally:
+            resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await upload
+        assert data.tell() == len(b"payload")
+
+    asyncio.run(run())
 
 
 def test_staged_upload_ca_bundle_precedence(monkeypatch, tmp_path):

@@ -4295,6 +4295,26 @@ def pending_cloud_end(staged_cloud_job, monkeypatch):
     return staged_cloud_job
 
 
+@pytest.mark.parametrize("shutting_down", [False, True])
+def test_pending_end_releases_slot_after_exhaustion(
+    pending_cloud_end, shutting_down, caplog
+):
+    service, state, clock, _ = pending_cloud_end
+    remaining_batches = cloud_jobs._CLOUD_END_MAX_BATCHES - 1
+    state.collector_job_end_statuses = [503] * (
+        remaining_batches * bloodhound_enterprise.CLOUD_JOB_END_MAX_ATTEMPTS
+    )
+    poll = service.jobs.drain_once if shutting_down else service.jobs.poll
+    for _ in range(remaining_batches):
+        clock.sleep(service.jobs.poll_delay(300))
+        poll(300)
+    assert not state.collector_job_end_statuses
+    assert service.jobs._active_job_id is None
+    assert service.jobs.next_heartbeat_at is None
+    assert len(state.collector_job_queue_requests) == (1 if shutting_down else 2)
+    assert "BHE outcome is unconfirmed" in caplog.text
+
+
 def test_pending_end_backs_off_between_retry_batches(pending_cloud_end):
     service, state, clock, _ = pending_cloud_end
     attempts = bloodhound_enterprise.CLOUD_JOB_END_MAX_ATTEMPTS

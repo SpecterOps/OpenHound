@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import gzip
 import hashlib
@@ -331,15 +332,37 @@ class BloodHoundEnterprise(BloodHound):
             if inspect.isawaitable(check):
                 await check
 
+        proxy = requests.utils.select_proxy(
+            str(url), requests.utils.get_environ_proxies(str(url))
+        )
+        if proxy:
+            proxy = requests.utils.prepend_scheme_if_needed(proxy, "http")
         async with httpx2.AsyncClient(
-            timeout=httpx2.Timeout(120, connect=10), verify=_cloud_upload_tls_verify()
+            timeout=httpx2.Timeout(120, connect=10),
+            verify=_cloud_upload_tls_verify(),
+            proxy=proxy,
+            trust_env=False,
         ) as http:
             refreshed = False
             redirects = 0
             while True:
                 data.seek(position)
                 credentials = self.token_id, self.token_key
-                headers = self._signed_headers("POST", path, data)
+                signing = asyncio.create_task(
+                    asyncio.to_thread(self._signed_headers, "POST", path, data)
+                )
+                try:
+                    headers = await asyncio.shield(signing)
+                except asyncio.CancelledError:
+                    # The caller closes data on return. A timeout and a lost claim
+                    # can both cancel this task while the signing thread is reading.
+                    while not signing.done():
+                        try:
+                            await asyncio.wait({signing})
+                        except asyncio.CancelledError:
+                            continue
+                    signing.exception()
+                    raise
                 headers["Content-Length"] = str(length)
                 await check_claim()
                 if credentials != (self.token_id, self.token_key):
