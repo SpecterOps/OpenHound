@@ -437,8 +437,7 @@ def make_service(mock_bloodhound_api, monkeypatch, request):
             cloud_collection=managed,
             status=status,
         )
-        if status is not None:
-            request.addfinalizer(service.worker.close)
+        request.addfinalizer(service.worker.close)
         return service
 
     return create
@@ -2353,9 +2352,9 @@ def test_aws_preparation_keeps_safe_runtime_diagnostics(
 
 
 @pytest.mark.parametrize("collector_name", ["aws", "other"])
-def test_workers_keep_generic_document_validation(collector_name):
+def test_workers_keep_generic_document_validation(collector_name, tmp_path):
     with pytest.raises(CloudConfigurationError, match="nested TOML sections"):
-        _subprocess_collect(collector_name, "job", {"flat": "invalid"}, {}, True)
+        _subprocess_collect(collector_name, "job", {"flat": "invalid"}, {}, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -2478,7 +2477,7 @@ def test_cloud_poll_starts_claimed_job_and_tracks_worker(
             job_id,
             CLAIMED_PARAMS,
             COLLECTOR_SECRETS,
-            True,
+            service.worker._staging_path,
         )
     ]
     assert service.worker.job_running == job_id
@@ -2647,7 +2646,7 @@ def test_cloud_start_failure_retries_prepared_job_before_discovery(
         job_id,
         CLAIMED_PARAMS,
         COLLECTOR_SECRETS,
-        True,
+        worker._staging_path,
     )
     assert worker.future is future
     for forbidden in ("raw-provider-secret", "private-credential-value"):
@@ -4055,7 +4054,8 @@ def test_stalled_upload_reports_failure_after_retry_window(
     state.collector_job_end_statuses = [503] * end_attempts
     poll(300)
     assert len(state.collector_job_end_requests) == end_attempts
-    assert result.output_path.exists()
+    assert not result.output_path.exists()
+    clock.sleep(service.jobs.poll_delay(300))
     poll(300)
     assert state.collector_job_end_requests == [
         {
@@ -4105,31 +4105,42 @@ def test_heartbeat_between_end_attempts(
 
 
 @pytest.mark.parametrize("shutting_down", [False, True])
-def test_exhausted_end_retries_release_completed_job(
-    staged_cloud_job, monkeypatch, shutting_down
+@pytest.mark.parametrize("final_status", [200, 404], ids=["acknowledged", "claim-lost"])
+def test_end_outage_retries_until_bhe_recovers(
+    staged_cloud_job, monkeypatch, shutting_down, final_status
 ):
     service, state, clock, result = staged_cloud_job
     monkeypatch.setattr(bloodhound_enterprise, "time", clock)
     attempts = bloodhound_enterprise.CLOUD_JOB_END_MAX_ATTEMPTS
-    state.collector_job_end_statuses = [503] * (2 * attempts)
+    state.collector_job_end_statuses = [503] * (2 * attempts) + [final_status]
     service._poll()
     assert len(state.collector_job_end_requests) == attempts
-    assert result.output_path.exists()
+    assert not result.output_path.exists()
+    assert service.worker.future is None
 
-    clock.now = service.jobs.next_heartbeat_at
-    if shutting_down:
-        assert service.jobs.drain_once(1200) is None
-    else:
-        service._poll()
+    poll = service.jobs.drain_once if shutting_down else service.jobs.poll
+    first_delay = service.jobs.poll_delay(1200)
+    poll(1200)
+    assert len(state.collector_job_end_requests) == attempts
+    clock.sleep(first_delay)
+    poll(1200)
     assert len(state.collector_job_end_requests) == 2 * attempts
-    assert state.collector_job_heartbeat_requests == [(result.job_id, b"")]
+    assert len(state.collector_job_queue_requests) == 1
+    second_delay = service.jobs.poll_delay(1200)
+    assert second_delay > first_delay > 0
+    clock.sleep(second_delay)
+    poll(1200)
+    assert state.collector_job_end_requests == [
+        {"job_id": result.job_id, "body": {"outcome": "succeeded"}}
+    ] * (2 * attempts + 1)
+    assert len(state.collector_job_queue_requests) == (1 if shutting_down else 2)
     assert state.managed_ingest_requests == [result.job_id] * len(result.data_files)
     assert service.jobs.next_heartbeat_at is None
     assert service.worker.job_running is None
     assert not result.output_path.exists()
 
 
-def test_acknowledged_end_stops_renewal_before_local_cleanup(
+def test_cleanup_retry_does_not_repeat_uploads(
     staged_cloud_job, monkeypatch
 ):
     service, state, clock, result = staged_cloud_job
@@ -4141,11 +4152,11 @@ def test_acknowledged_end_stops_renewal_before_local_cleanup(
 
     monkeypatch.setattr(service.worker, "release", fail_once)
     service._poll()
-    assert service.jobs.next_heartbeat_at is None
+    assert state.collector_job_end_requests == []
     assert service.worker.job_running == result.job_id
     clock.now = 600
     service._poll()
-    assert state.collector_job_heartbeat_requests == []
+    assert len(state.managed_ingest_requests) == len(result.data_files)
     assert len(state.collector_job_end_requests) == 1
     assert service.worker.job_running is None
 
@@ -4205,13 +4216,13 @@ def test_cloud_job_uses_shared_poll_loop_without_polling_for_new_jobs(
         monkeypatch.setattr(service.jobs, "check_cloud_collector_jobs", lambda: None)
         service._poll()
 
-    assert submitted[0][1:] == (
+    assert submitted[0][1:-1] == (
         "openhound-sample",
         "collector-job-123",
         {"node_count": 4},
         {"token": "secret-value"},
-        True,
     )
+    assert isinstance(submitted[0][-1], Path)
     assert mock_bloodhound_api.app.state.collector_job_start_requests == [
         ("collector-job-123", b"")
     ]
@@ -4391,6 +4402,11 @@ def test_cloud_heartbeat_claim_loss_stops_worker_without_reporting_outcome(
     assert mock_bloodhound_api.app.state.job_ended is False
 
 
+def _write_partial_graph(staging_path):
+    (staging_path / "partial.json").write_bytes(b"partial graph")
+    time.sleep(60)
+
+
 def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
     mock_managed_service, mock_bloodhound_api, monkeypatch
 ):
@@ -4399,7 +4415,7 @@ def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
     original_submit = executor.submit
     service.worker.executor = executor
     monkeypatch.setattr(
-        executor, "submit", lambda *args: original_submit(time.sleep, 60)
+        executor, "submit", lambda *args: original_submit(_write_partial_graph, args[-1])
     )
 
     def lose_claim(job_id):
@@ -4410,9 +4426,11 @@ def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
         service.jobs.run_claimed_job("collector-job-123", {}, {})
         future = service.worker.future
         deadline = time.monotonic() + 10
-        while not future.running() and time.monotonic() < deadline:
+        staging_path = service.worker._staging_path
+        partial_graph = staging_path / "partial.json"
+        while not partial_graph.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert future.running()
+        assert partial_graph.exists()
         workers = list(executor._processes.values())
         assert workers and all(worker.is_alive() for worker in workers)
 
@@ -4420,6 +4438,7 @@ def test_cloud_heartbeat_claim_loss_kills_a_real_running_process(
         service._poll()
 
         assert all(not worker.is_alive() for worker in workers)
+        assert not staging_path.exists()
         assert future.done()
         assert service.worker.future is None
         assert service.worker.executor is not executor
@@ -4539,11 +4558,10 @@ def test_cloud_shutdown_retries_completion_and_renews_claim(
         return original_end(job, outcome, **kwargs)
 
     def check_retry_state(now):
-        assert now == 300  # Only one retry delay should be needed.
-        assert service.worker.future is future
-        assert service.worker.job_running == job_id
+        assert now == (300 if failure_phase == "upload" else 30)
+        assert (service.worker.future is future) == (failure_phase == "upload")
         assert result.uploaded_files == (2 if failure_phase == "success_report" else 1)
-        assert output.exists()
+        assert output.exists() == (failure_phase == "upload")
         assert mock_bloodhound_api.app.state.collector_job_end_requests == []
 
     clock.on_sleep = check_retry_state
@@ -4567,9 +4585,9 @@ def test_cloud_shutdown_retries_completion_and_renews_claim(
     assert mock_bloodhound_api.app.state.collector_job_end_requests == [
         {"job_id": job_id, "body": body}
     ]
-    assert mock_bloodhound_api.app.state.collector_job_heartbeat_requests == [
-        (job_id, b"")
-    ]
+    assert mock_bloodhound_api.app.state.collector_job_heartbeat_requests == (
+        [(job_id, b"")] if failure_phase == "upload" else []
+    )
     assert mock_bloodhound_api.app.state.job_ended is False
     assert service.worker.future is service.worker.job_running is None
     assert not output.exists()
@@ -4870,7 +4888,7 @@ def test_cloud_completion_retries_remaining_uploads_before_ending(
     assert status.snapshot()["available_slots"] == 1
 
 
-@pytest.mark.parametrize("status", [307, 308, 400, 401, 403, 415])
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308, 400, 401, 403, 415])
 @pytest.mark.parametrize("retry_end", [False, True])
 def test_permanent_upload_rejection_ends_failed_without_retrying_upload(
     mock_managed_service, monkeypatch, tmp_path, caplog, status, retry_end
@@ -4903,14 +4921,16 @@ def test_permanent_upload_rejection_ends_failed_without_retrying_upload(
     monkeypatch.setattr(service.client, "upload_staged_cloud_collector_job_data", upload)
     monkeypatch.setattr(service.client, "end_cloud_collector_job", end)
 
+    clock = FakeClock()
+    clock.install(monkeypatch)
     if retry_end:
         with pytest.raises(BloodHoundHTTPError):
             service.jobs._handle_completed_job(job_id)
-        assert service.worker.future is future
-        assert service.worker.job_running == job_id
-        assert output.exists()
-
-    service.jobs._handle_completed_job(job_id)
+        assert not output.exists()
+        clock.sleep(service.jobs.poll_delay(300))
+        service._poll()
+    else:
+        service.jobs._handle_completed_job(job_id)
 
     assert uploads == [(job_id, b"file-0"), (job_id, b"file-1")]
     assert ends == [
@@ -5005,11 +5025,14 @@ def test_cloud_end_retry_does_not_upload_accepted_files_again(
             raise BloodHoundHTTPError("temporary error", 500)
 
     monkeypatch.setattr(service.client, "end_cloud_collector_job", end)
+    clock = FakeClock()
+    clock.install(monkeypatch)
     with pytest.raises(BloodHoundHTTPError):
         service.jobs._handle_completed_job(job_id)
-    assert output.exists()
-    assert service.worker.future is future
-    service.jobs._handle_completed_job(job_id)
+    assert not output.exists()
+    assert service.worker.future is None
+    clock.sleep(service.jobs.poll_delay(300))
+    service._poll()
     assert uploads == [b"graph"]
     assert ends == [(str(job_id), CloudCollectorJobOutcome.SUCCEEDED)] * 2
     assert snapshots[0] == snapshots[1]
@@ -5063,7 +5086,9 @@ def test_cloud_collection_stages_then_uploads_before_job_end(
         lambda value: tmp_path if value == "/tmp/openhound" else Path(value),
     )
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
-    result = _subprocess_collect("sample", job_id, cloud_collection=True)
+    staging_path = tmp_path / "staging"
+    staging_path.mkdir()
+    result = _subprocess_collect("sample", job_id, staging_path=staging_path)
     assert result.data_files
     assert mock_bloodhound_api.app.state.managed_ingest_requests == []
     assert mock_bloodhound_api.app.state.ingested_nodes == 0
@@ -5094,9 +5119,6 @@ def test_cloud_collection_stages_then_uploads_before_job_end(
 def test_failed_cloud_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
     output = tmp_path / "output"
     output.mkdir()
-    monkeypatch.setattr(
-        scheduler_worker.tempfile, "mkdtemp", lambda **kwargs: str(output)
-    )
     collector = SimpleNamespace(name="example", package_version="1", metadata=None)
     monkeypatch.setattr(
         scheduler_worker.CollectorManager,
@@ -5111,7 +5133,7 @@ def test_failed_cloud_conversion_cleans_up_staged_files(monkeypatch, tmp_path):
     monkeypatch.setattr(scheduler_worker.dataflow, "pipeline", fail)
     with pytest.raises(CloudConfigurationError, match="check worker logs"):
         _subprocess_collect(
-            "example", "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d", cloud_collection=True
+            "example", "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d", staging_path=output
         )
     assert not output.exists()
 

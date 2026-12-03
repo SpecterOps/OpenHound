@@ -32,9 +32,6 @@ _CLOUD_JOB_DRAIN_TIMEOUT_SECONDS = 60
 # Allow a transient ingest outage to span several renewals, but stop renewing
 # indefinitely when repeated attempts cannot get past the same staged file.
 _CLOUD_UPLOAD_RETRY_WINDOW_SECONDS = 30 * 60
-# Each call to /end already retries transient failures. Allow one more poll
-# to reconcile an ambiguous outcome before leaving recovery to BHE.
-_CLOUD_JOB_END_MAX_POLLS = 2
 HEARTBEAT_INTERVAL = 300  # seconds between renewals of a running claim
 
 
@@ -56,6 +53,16 @@ class PreparedCloudJob:
     job: CollectorJob = field(repr=False)
     credentials: dict[str, Any] = field(repr=False)
     environment: JobEnvironment = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class PendingCloudEnd:
+    """Completion state kept after releasing the worker and its staged files."""
+
+    job_id: str
+    failure_message: str | None
+    retry_at: float = 0
+    retry_delay: float = 30
 
 
 class CloudJobs:
@@ -84,7 +91,7 @@ class CloudJobs:
         self._drain_deadline: float | None = None
         self._upload_failure: str | None = None
         self._upload_retry_deadline: float | None = None
-        self._end_polls_remaining = _CLOUD_JOB_END_MAX_POLLS
+        self._pending_end: PendingCloudEnd | None = None
         self.next_heartbeat_at: float | None = None
 
     def on_start(self) -> None:
@@ -98,8 +105,14 @@ class CloudJobs:
             or self._pending_cloud_failure is not None
         )
 
+    @property
+    def _active_job_id(self) -> int | str | None:
+        if self._pending_end is not None:
+            return self._pending_end.job_id
+        return self.worker.job_running
+
     def poll(self, interval: int) -> None:
-        job_id = self.worker.job_running
+        job_id = self._active_job_id
         if job_id is not None:
             assert isinstance(job_id, str)
             if not self._poll_running_job(job_id):
@@ -126,12 +139,12 @@ class CloudJobs:
             delay = self._reconcile_during_shutdown(interval, after_poll=after_poll)
             if delay is not None:
                 return delay
-        if self.worker.future is None:
+        job_id = self._active_job_id
+        if job_id is None:
             return None
-        job_id = self.worker.job_running
         assert isinstance(job_id, str)
         self._poll_running_job(job_id, shutting_down=True)
-        return self.poll_delay(interval) if self.worker.future is not None else None
+        return self.poll_delay(interval) if self._active_job_id is not None else None
 
     def _heartbeat_delay(self) -> float | None:
         if self.next_heartbeat_at is None:
@@ -140,7 +153,10 @@ class CloudJobs:
 
     def poll_delay(self, interval: int) -> float:
         remaining = self._heartbeat_delay()
-        return interval if remaining is None else min(interval, remaining)
+        delay = interval if remaining is None else min(interval, remaining)
+        if self._pending_end is not None:
+            return min(delay, max(0, self._pending_end.retry_at - time.monotonic()))
+        return delay
 
     def _reconcile_during_shutdown(
         self, interval: int, *, after_poll: bool
@@ -346,7 +362,7 @@ class CloudJobs:
             if prepared is not None:
                 runner(prepared)
                 self._clear_pending_cloud_start()
-                if self.status is not None and self.worker.job_running is None:
+                if self.status is not None and self._active_job_id is None:
                     job_id = str(prepared.job.id)
                     if self._pending_cloud_failure != job_id:
                         self.status.release(job_id)
@@ -364,6 +380,8 @@ class CloudJobs:
         environment: JobEnvironment | None = None,
     ) -> None:
         """Start a validated Cloud Collection job and submit it to the collection worker."""
+        if self._pending_end is not None:
+            raise RuntimeError(f"Job {self._pending_end.job_id} is still finalizing")
         self.worker.ensure_idle()
         if isinstance(job_id, UUID):
             job_id = str(job_id)
@@ -391,7 +409,7 @@ class CloudJobs:
         try:
             self.worker.start(
                 job_id,
-                report_failure=lambda message: self._end_job(job_id, message),
+                report_failure=partial(self._finish_job, job_id),
                 params=params,
                 secrets=secrets,
                 cloud_collection=True,
@@ -399,7 +417,7 @@ class CloudJobs:
                 attempt=attempt,
             )
         finally:
-            if self.worker.job_running is None:
+            if self._active_job_id is None:
                 self._clear_active_job(job_id)
 
     def _end_job(self, job_id: str, failure_message: str | None) -> None:
@@ -421,46 +439,47 @@ class CloudJobs:
         """Return to discovery on normal completion; retry retained work next poll."""
         try:
             self._heartbeat_if_due(job_id)
-            if self.worker.done:
+            if self._pending_end is not None:
+                self._report_pending_end(self._pending_end)
+            elif self.worker.done:
                 self._handle_completed_job(job_id)
-            return self.worker.job_running is None
+            return self._active_job_id is None
         except CloudClaimLost:
             self._abort_cloud_job(job_id)
         except Exception:  # noqa: BLE001 - redact sensitive errors; retain work for retry
             logger.error(
-                "Error reporting completed Cloud Collection job%s; retaining result for retry.",
+                "Error reporting completed Cloud Collection job%s; will retry.",
                 " during shutdown" if shutting_down else "",
             )
         return False
 
     def _handle_completed_job(self, job_id: str) -> None:
         result, failure = self.worker.completed_result()
-        if self._end_polls_remaining:
-            if result is not None and result.output_path is not None:
-                if not self._deliver_result(job_id, result):
-                    return
-                failure = self._upload_failure
-            try:
-                self._end_job(job_id, failure)
-            except CloudClaimLost:
-                raise
-            except Exception:
-                self._end_polls_remaining -= 1
-                if self._end_polls_remaining:
-                    raise
-                self.next_heartbeat_at = None
-                logger.warning(
-                    "Cloud Collection job %s end retries exhausted; "
-                    "releasing local state with BHE outcome unconfirmed.",
-                    job_id,
-                )
-            else:
-                self._end_polls_remaining = 0
+        if result is not None and result.output_path is not None:
+            if not self._deliver_result(job_id, result):
+                return
+            failure = self._upload_failure
+        self.worker.release(result)
+        self._finish_job(job_id, failure)
+
+    def _finish_job(self, job_id: str, failure: str | None) -> None:
+        self._pending_end = PendingCloudEnd(job_id, failure)
+        self._report_pending_end(self._pending_end)
+
+    def _report_pending_end(self, pending: PendingCloudEnd) -> None:
+        if time.monotonic() < pending.retry_at:
+            return
         try:
-            self.worker.release(result)
-        finally:
-            if self.worker.job_running is None:
-                self._clear_active_job(job_id)
+            self._end_job(pending.job_id, pending.failure_message)
+        except CloudClaimLost:
+            logger.info(
+                "Cloud Collection job %s claim lost during finalization.", pending.job_id
+            )
+        except Exception:
+            pending.retry_at = time.monotonic() + pending.retry_delay
+            pending.retry_delay = min(2 * pending.retry_delay, HEARTBEAT_INTERVAL)
+            raise
+        self._clear_active_job(pending.job_id)
 
     def _deliver_result(self, job_id: str, result: Result) -> bool:
         """Attempt delivery and return whether this job can still be ended."""
@@ -482,7 +501,7 @@ class CloudJobs:
                 if error.code in (404, 409):
                     self._abort_cloud_job(job_id)
                     return False
-                if error.code in (307, 308, 400, 401, 403, 415):
+                if 300 <= error.code < 400 or error.code in (400, 401, 403, 415):
                     self._upload_failure = (
                         f"Collector data upload rejected (HTTP {error.code})"
                     )
@@ -527,7 +546,7 @@ class CloudJobs:
         self.next_heartbeat_at = None
         self._upload_failure = None
         self._upload_retry_deadline = None
-        self._end_polls_remaining = _CLOUD_JOB_END_MAX_POLLS
+        self._pending_end = None
         if self.status is not None:
             self.status.release(job_id)
 
@@ -562,6 +581,7 @@ class CloudJobs:
             "Cloud Collection job %s claim lost; stopping collection.", job_id
         )
         try:
-            self.worker.abort()
+            if self.worker.job_running is not None:
+                self.worker.abort()
         finally:
             self._clear_active_job(job_id)

@@ -223,22 +223,23 @@ def test_staged_upload_replays_signed_post_after_redirect_and_401(
 
 
 @pytest.mark.parametrize(
-    ("location", "expected_posts"),
+    ("status", "location", "expected_posts"),
     [
-        ("https://elsewhere.example/ingest", 1),
-        ("http://bhe.example/ingest", 1),
-        ("https://bhe.example:8443/ingest", 1),
-        ("/loop", 2),
+        (302, "/login", 1),
+        (307, "https://elsewhere.example/ingest", 1),
+        (307, "http://bhe.example/ingest", 1),
+        (307, "https://bhe.example:8443/ingest", 1),
+        (307, "/loop", 2),
     ],
 )
 def test_staged_upload_rejects_unsafe_or_excessive_redirects(
-    monkeypatch, location, expected_posts
+    monkeypatch, status, location, expected_posts
 ):
     posts = []
 
     async def respond(request):
         posts.append(request.url)
-        return httpx2.Response(307, headers={"Location": location})
+        return httpx2.Response(status, headers={"Location": location})
 
     http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond), max_redirects=1)
     monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: http)
@@ -249,5 +250,5 @@ def test_staged_upload_rejects_unsafe_or_excessive_redirects(
                 str(JOB_ID), BytesIO(b"payload"), lambda: None
             )
         )
-    assert error.value.code == 307
+    assert error.value.code == status
     assert len(posts) == expected_posts
