@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -4308,6 +4309,7 @@ def test_pending_end_releases_slot_after_exhaustion(
     pending_cloud_end, shutting_down, caplog
 ):
     service, state, clock, _ = pending_cloud_end
+    service.jobs.status = MagicMock()
     remaining_batches = cloud_jobs._CLOUD_END_MAX_BATCHES - 1
     state.collector_job_end_statuses = [503] * (
         remaining_batches * bloodhound_enterprise.CLOUD_JOB_END_MAX_ATTEMPTS
@@ -4321,6 +4323,9 @@ def test_pending_end_releases_slot_after_exhaustion(
     assert service.jobs.next_heartbeat_at is None
     assert len(state.collector_job_queue_requests) == (1 if shutting_down else 2)
     assert "BHE outcome is unconfirmed" in caplog.text
+    assert terminal_events(service.jobs.status) == [
+        ("CollectionAborted", cloud_jobs._OUTCOME_UNCONFIRMED_NOTE)
+    ]
 
 
 def test_pending_end_backs_off_between_retry_batches(pending_cloud_end):
@@ -4336,6 +4341,109 @@ def test_pending_end_backs_off_between_retry_batches(pending_cloud_end):
     assert len(state.collector_job_end_requests) == 2 * attempts
     assert len(state.collector_job_queue_requests) == 1
     assert service.jobs.poll_delay(1200) > first_delay > 0
+
+
+def terminal_events(status):
+    return [(call.args[0], call.kwargs["note"]) for call in status.emit.call_args_list]
+
+
+@pytest.mark.parametrize(
+    ("end_response", "expected"),
+    [
+        (200, ("CollectionSucceeded", "Collection completed")),
+        (503, ("CollectionAborted", cloud_jobs._CLAIM_LOST_NOTE)),
+        (
+            requests.Timeout,
+            ("CollectionAborted", cloud_jobs._OUTCOME_UNCONFIRMED_NOTE),
+        ),
+    ],
+    ids=["accepted", "rejected", "unanswered"],
+)
+def test_claim_loss_during_in_flight_end_uses_end_response(
+    mock_managed_service, monkeypatch, end_response, expected
+):
+    jobs = mock_managed_service.jobs
+    jobs.status = MagicMock()
+    claim_lost = threading.Event()
+    end_requests = []
+
+    def request(method, url, **kwargs):
+        end_requests.append(url)
+        assert claim_lost.wait(3), "no heartbeat while /end was in flight"
+        if isinstance(end_response, type):
+            raise end_response("no response")
+        return SimpleNamespace(status_code=end_response, text="")
+
+    def heartbeat(job_id):
+        claim_lost.set()
+        raise BloodHoundHTTPError("claim lost", 404)
+
+    monkeypatch.setattr(requests, "request", request)
+    monkeypatch.setattr(jobs.client, "heartbeat_cloud_collector_job", heartbeat)
+    monkeypatch.setattr(cloud_jobs, "HEARTBEAT_INTERVAL", 0.02)
+    jobs.next_heartbeat_at = time.monotonic() + 0.02
+    jobs._finish_job("job", None)
+
+    assert len(end_requests) == 1
+    assert terminal_events(jobs.status) == [expected]
+    assert jobs._active_job_id is None
+
+
+@pytest.mark.parametrize(
+    ("first_batch_status", "expected_note"),
+    [
+        (504, cloud_jobs._OUTCOME_UNCONFIRMED_NOTE),
+        (503, cloud_jobs._CLAIM_LOST_NOTE),
+    ],
+    ids=["unanswered", "rejected"],
+)
+def test_heartbeat_404_while_end_retry_is_pending(
+    staged_cloud_job, monkeypatch, first_batch_status, expected_note
+):
+    service, state, clock, _ = staged_cloud_job
+    monkeypatch.setattr(bloodhound_enterprise, "time", clock)
+    attempts = bloodhound_enterprise.CLOUD_JOB_END_MAX_ATTEMPTS
+    state.collector_job_end_statuses = [first_batch_status] * attempts
+    service._poll()
+    assert service.jobs._pending_end is not None
+    service.jobs.status = MagicMock()
+
+    # The lease renewal falls due before the next /end retry batch.
+    state.collector_job_heartbeat_statuses = [404]
+    service.jobs.next_heartbeat_at = clock.now
+    assert clock.now < service.jobs._pending_end.retry_at
+    service.jobs.poll(1200)
+
+    assert len(state.collector_job_end_requests) == attempts
+    assert terminal_events(service.jobs.status) == [
+        ("CollectionAborted", expected_note)
+    ]
+    assert service.jobs._active_job_id is None
+
+
+@pytest.mark.parametrize(
+    ("end_statuses", "expected_note"),
+    [
+        ([504, 404], cloud_jobs._OUTCOME_UNCONFIRMED_NOTE),
+        ([503, 404], cloud_jobs._CLAIM_LOST_NOTE),
+        ([404], cloud_jobs._CLAIM_LOST_NOTE),
+    ],
+    ids=["after-unanswered", "after-rejected", "first-attempt"],
+)
+def test_end_404_emits_terminal_event(
+    staged_cloud_job, monkeypatch, end_statuses, expected_note
+):
+    service, state, clock, _ = staged_cloud_job
+    monkeypatch.setattr(bloodhound_enterprise, "time", clock)
+    service.jobs.status = MagicMock()
+    state.collector_job_end_statuses = list(end_statuses)
+    service._poll()
+
+    assert len(state.collector_job_end_requests) == len(end_statuses)
+    assert terminal_events(service.jobs.status) == [
+        ("CollectionAborted", expected_note)
+    ]
+    assert service.jobs._active_job_id is None
 
 
 @pytest.mark.parametrize("shutting_down", [False, True], ids=["poll", "shutdown"])
