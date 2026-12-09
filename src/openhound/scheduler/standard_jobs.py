@@ -1,6 +1,7 @@
 """BHE client jobs and support-bundle operations for Standard Collection."""
 
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 import openhound.core.logging as openhound_logging
@@ -73,13 +74,17 @@ class StandardJobs:
         return None
 
     def check_jobs(self) -> Job | None:
-        """Check BHE for new jobs; existing jobs may be running elsewhere."""
+        """Return the earliest due job; BHE also lists jobs scheduled for later."""
         logger.info("Checking for new jobs in BloodHound Enterprise.")
-        new_jobs = self.client.jobs_available
-        if new_jobs.data:
-            logger.info(f"New job available: {new_jobs.data[0].id}")
-            return new_jobs.data[0]
-        return None
+        next_job = min(
+            self.client.jobs_available.data,
+            key=lambda job: job.execution_time,
+            default=None,
+        )
+        if next_job is None or next_job.execution_time > datetime.now(UTC):
+            return None
+        logger.info("New job available: %s", next_job.id)
+        return next_job
 
     def _start_job(self, job: Job) -> None:
         self.worker.ensure_idle()

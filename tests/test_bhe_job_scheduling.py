@@ -104,6 +104,7 @@ def mock_bloodhound_api():
     app.state.collector_job_heartbeat_requests = []
     app.state.start_payload = None
     app.state.jobs_available_requests = 0
+    app.state.jobs_available_response = load_json("jobs_available_with_job.json")
     app.state.jobs_current_requests = 0
     app.state.collector_job_queue_requests = []
     app.state.collector_job_queue_response = load_json(
@@ -134,7 +135,7 @@ def mock_bloodhound_api():
     async def jobs_available():
         app.state.jobs_available_requests += 1
         if not app.state.job_started:
-            return load_json("jobs_available_with_job.json")
+            return app.state.jobs_available_response
         return load_json("jobs_available_empty.json")
 
     @app.get("/api/v2/jobs/current")
@@ -875,6 +876,49 @@ def test_jobs_no_jobs_available(mock_service, mock_bloodhound_api):
 
     mock_bloodhound_api.app.state.job_started = True
     assert mock_service.jobs.check_jobs() is None
+
+
+def test_standard_poll_waits_until_execution_time(
+    mock_service, mock_bloodhound_api, monkeypatch
+):
+    state = mock_bloodhound_api.app.state
+    job = state.jobs_available_response["data"][0]
+    job["execution_time"] = "2026-12-09T07:00:00-05:00"
+    due_at = datetime(2026, 12, 9, 12, tzinfo=UTC)
+    poll_time = due_at - timedelta(seconds=1)
+    monkeypatch.setattr(
+        standard_jobs,
+        "datetime",
+        SimpleNamespace(now=lambda tz: poll_time.astimezone(tz)),
+    )
+
+    mock_service._poll()
+    assert state.start_payload is None
+    assert mock_service.worker.executor.submitted == []
+
+    poll_time = due_at
+    mock_service._poll()
+    assert state.start_payload == {"id": job["id"]}
+    assert mock_service.worker.job_running == job["id"]
+
+
+def test_standard_poll_starts_earliest_due_job_in_unsorted_response(
+    mock_service, mock_bloodhound_api
+):
+    state = mock_bloodhound_api.app.state
+    job = state.jobs_available_response["data"][0]
+    now = datetime.now(UTC)
+    state.jobs_available_response["data"] = [
+        dict(job, id=125, execution_time=(now + timedelta(hours=1)).isoformat()),
+        dict(job, id=124, execution_time=now.isoformat()),
+        dict(
+            job, event_id=None, execution_time=(now - timedelta(minutes=1)).isoformat()
+        ),
+    ]
+
+    mock_service._poll()
+    assert state.start_payload == {"id": job["id"]}
+    assert mock_service.worker.job_running == job["id"]
 
 
 def test_cloud_collector_job_check_requests_first_queue_job(
