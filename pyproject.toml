@@ -34,7 +34,7 @@ all = [
     "openhound-jamf==0.5.0",
     "openhound-github==0.23.0",
     "openhound-okta==0.15.0",
-    "openhound-aws==0.5.3",
+    "openhound-aws==0.5.4",
 ]
 jamf = [
     "openhound-jamf==0.5.0",
@@ -46,7 +46,7 @@ okta = [
     "openhound-okta==0.15.0",
 ]
 aws = [
-    "openhound-aws==0.5.3",
+    "openhound-aws==0.5.4",
 ]
 
 [project.scripts]
