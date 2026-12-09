@@ -10,6 +10,11 @@ on:
         description: "Dockerfile target for building (enterprise, cli, base)"
         required: true
         type: string
+      publish_as_candidate:
+        description: "Publish as candidate (enterprise only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -20,6 +25,22 @@ jobs:
     name: Push Image to Docker Registry (${{ inputs.target }})
     runs-on: ubuntu-latest
     steps:
+      - name: Validate candidate inputs
+        if: ${{ inputs.publish_as_candidate }}
+        env:
+          IMAGE_TAG: ${{ inputs.tag }}
+          IMAGE_TARGET: ${{ inputs.target }}
+        run: |
+          if [[ "$IMAGE_TARGET" != enterprise ]]; then
+            echo "::error::Publish as candidate requires the enterprise Dockerfile target."
+            exit 1
+          fi
+
+          if [[ ! "$IMAGE_TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected an unprefixed release-candidate tag such as 0.5.0-rc9346008."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v6
 
@@ -32,6 +53,8 @@ jobs:
           tags: |
             type=raw,prefix=ecr-${{ inputs.target }},value=${{ inputs.tag }},enable=true
             type=sha,format=short,prefix=ecr-${{ inputs.target }},enable=true
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.publish_as_candidate }}
+            type=raw,value=candidate,enable=${{ inputs.publish_as_candidate }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
