@@ -125,9 +125,12 @@ class Service:
                 if self._stopping:
                     after_poll = True
                     break
+                delay: float = self.interval
+                if isinstance(self.jobs, CloudJobs):
+                    delay = self.jobs.poll_delay(self.interval)
                 if self.status is None:
-                    time.sleep(self.interval)
+                    time.sleep(delay)
                 else:
-                    self.status.wait_for_shutdown(self.interval)
+                    self.status.wait_for_shutdown(delay)
         finally:
             self._shutdown(after_poll=after_poll)
