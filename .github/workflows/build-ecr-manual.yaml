@@ -1,5 +1,5 @@
 name: Build enterprise candidate image for ECR
-run-name: Enterprise candidate — ${{ inputs.tag }} — ${{ github.ref_name }}
+run-name: Build image for ECR — ${{ inputs.tag }} — enterprise — candidate
 on:
   workflow_dispatch:
     inputs:
