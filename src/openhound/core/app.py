@@ -12,6 +12,7 @@ from dlt.common.libs import pydantic as dlt_pydantic
 from dlt.common.pipeline import LoadInfo
 from dlt.extract.resource import DltResource
 from dlt.extract.source import DltSource
+from pydantic import ValidationError
 
 from openhound.cli.collect import collect
 from openhound.cli.convert import convert
@@ -19,6 +20,7 @@ from openhound.cli.preproc import preprocess
 from openhound.core import validate
 from openhound.core.asset import BaseAsset, EdgeDef, NodeDef
 from openhound.core.collect import CollectContext, Collector
+from openhound.core.configuration import FileFormat, TableFormat, WriteDisposition
 from openhound.core.convert import ConvertContext, Converter, Method
 from openhound.core.models.extension import Extension
 from openhound.core.preproc import PreProcContext, PreProcessor
@@ -45,6 +47,32 @@ InputPath = Annotated[
 ]
 
 DEFAULT_LOOKUP_FILE = Path("lookup.duckdb")
+
+ReaderFileFormat = Annotated[
+    FileFormat | None,
+    typer.Option(
+        help="Raw file format (defaults to [openhound] configuration, then JSONL)"
+    ),
+]
+ReaderGlob = Annotated[
+    str | None,
+    typer.Option(
+        help="Glob relative to each resource directory (defaults to the configured value or the selected file format's pattern)"
+    ),
+]
+ReaderTableFormat = Annotated[
+    TableFormat | None,
+    typer.Option(
+        help="Read table snapshots through DLT's dataset reader, cannot be combined with --glob"
+    ),
+]
+ReaderChunkSize = Annotated[
+    int | None,
+    typer.Option(
+        min=1,
+        help="Maximum input rows per reader batch (defaults to configuration, then 1000)",
+    ),
+]
 
 
 class Contract(str, Enum):
@@ -87,7 +115,7 @@ class OpenHound:
         self.dlt_transformers: list[DltResource] = []
 
         # Store the graph definitions for this source
-        self.assets: list[BaseAsset] = []
+        self.assets: list[type[BaseAsset]] = []
         self.nodes: list[NodeDef] = []
         self.edges: list[EdgeDef] = []
 
@@ -129,19 +157,36 @@ class OpenHound:
                         help="DLT contract applied when fields do not match the data types defined in the Pydantic model",
                     ),
                 ] = Contract.discard_row,
+                file_format: Annotated[
+                    FileFormat | None,
+                    typer.Option(help="Raw collection file format"),
+                ] = None,
+                table_format: Annotated[
+                    TableFormat | None,
+                    typer.Option(
+                        help="Optional table format (requires --file-format parquet)"
+                    ),
+                ] = None,
             ) -> LoadInfo | None:
                 schema_contract = {
                     "tables": tables_contract,
                     "columns": columns_contract,
                     "data_type": data_type_contract,
                 }
-                collector = Collector(
-                    name=self.name,
-                    output_path=output_path,
-                    resources=resources,
-                    progress=progress,
-                    schema_contract=schema_contract,
-                )
+                try:
+                    collector = Collector(
+                        name=self.name,
+                        output_path=output_path,
+                        resources=resources,
+                        progress=progress,
+                        schema_contract=schema_contract,
+                        file_format=file_format,
+                        table_format=table_format,
+                    )
+                except ValidationError as error:
+                    raise typer.BadParameter(
+                        str(error), param_hint="--file-format / --table-format"
+                    ) from error
 
                 ctx = CollectContext(pipeline=collector)
                 source_method: DltSource = func(ctx)
@@ -192,6 +237,10 @@ class OpenHound:
                 lookup_file: Path = DEFAULT_LOOKUP_FILE,
                 progress: Progress = Progress.tqdm,
                 method: Method = Method.write,
+                file_format: FileFormat | None = None,
+                glob: str | None = None,
+                table_format: TableFormat | None = None,
+                chunksize: int | None = None,
             ) -> LoadInfo:
                 lookup_session = None
                 if lookup:
@@ -201,15 +250,25 @@ class OpenHound:
                 if isinstance(progress, str):
                     progress = Progress(progress)
 
-                converter = Converter(
-                    name=self.name,
-                    source_kind=self.source_kind,
-                    input_path=input_path,
-                    output_path=output_path,
-                    lookup=lookup_session,
-                    progress=progress,
-                    method=method,
-                )
+                try:
+                    converter = Converter(
+                        name=self.name,
+                        source_kind=self.source_kind,
+                        input_path=input_path,
+                        output_path=output_path,
+                        lookup=lookup_session,
+                        progress=progress,
+                        method=method,
+                        file_format=file_format,
+                        glob=glob,
+                        table_format=table_format,
+                        chunksize=chunksize,
+                    )
+                except ValidationError as error:
+                    raise typer.BadParameter(
+                        str(error),
+                        param_hint="--file-format / --glob / --table-format / --chunksize",
+                    ) from error
 
                 source_method, extra_context = func(
                     ConvertContext(
@@ -251,6 +310,10 @@ class OpenHound:
                         help="DuckDB lookup file path",
                     ),
                 ] = DEFAULT_LOOKUP_FILE,
+                file_format: ReaderFileFormat = None,
+                glob: ReaderGlob = None,
+                table_format: ReaderTableFormat = None,
+                chunksize: ReaderChunkSize = None,
             ) -> LoadInfo:
                 return run_convert(
                     input_path=input_path,
@@ -258,6 +321,10 @@ class OpenHound:
                     lookup_file=lookup_file,
                     progress=progress,
                     method=Method.write,
+                    file_format=file_format,
+                    glob=glob,
+                    table_format=table_format,
+                    chunksize=chunksize,
                 )
 
             logger.debug(f"Registering convert command for {self.name}")
@@ -300,14 +367,28 @@ class OpenHound:
                 progress: Progress = typer.Option(
                     Progress.tqdm, help="Select progress tracker option"
                 ),
+                file_format: ReaderFileFormat = None,
+                glob: ReaderGlob = None,
+                table_format: ReaderTableFormat = None,
+                chunksize: ReaderChunkSize = None,
             ) -> LoadInfo:
-                preprocessor = PreProcessor(
-                    name=self.name,
-                    input_path=input_path,
-                    output_file=output_file,
-                    progress=progress,
-                    transformer=transformer,
-                )
+                try:
+                    preprocessor = PreProcessor(
+                        name=self.name,
+                        input_path=input_path,
+                        output_file=output_file,
+                        progress=progress,
+                        transformer=transformer,
+                        file_format=file_format,
+                        glob=glob,
+                        table_format=table_format,
+                        chunksize=chunksize,
+                    )
+                except ValidationError as error:
+                    raise typer.BadParameter(
+                        str(error),
+                        param_hint="--file-format / --glob / --table-format / --chunksize",
+                    ) from error
 
                 resource_list = func(PreProcContext(pipeline=preprocessor))
                 return preprocessor.run(resources=resource_list)
@@ -332,7 +413,10 @@ class OpenHound:
         *dlt_args,
         **dlt_kwargs,
     ):
-        """Decorator to register a DLT transformer with added exception handling."""
+        """Register a DLT transformer, defaulting to full-state replacement."""
+
+        if dlt_kwargs.get("write_disposition") is None:
+            dlt_kwargs["write_disposition"] = WriteDisposition.REPLACE.value
 
         def decorator(func: Callable) -> DltResource:
             transformer_name = dlt_kwargs.get("name", func.__name__)
@@ -349,7 +433,10 @@ class OpenHound:
         *dlt_args,
         **dlt_kwargs,
     ):
-        """Decorator to register a DLT resource with added exception handling."""
+        """Register a DLT resource, defaulting to full-state replacement."""
+
+        if dlt_kwargs.get("write_disposition") is None:
+            dlt_kwargs["write_disposition"] = WriteDisposition.REPLACE.value
 
         def decorator(func: Callable) -> DltResource:
             resource_name = dlt_kwargs.get("name", func.__name__)
@@ -396,7 +483,7 @@ class OpenHound:
             description (str, optional): Description of the resource
         """
 
-        def decorator(func: BaseAsset):
+        def decorator(func: type[BaseAsset]):
             self.assets.append(func)
             if node:
                 self.nodes.append(node)

@@ -8,6 +8,12 @@ from dlt.destinations import filesystem
 from dlt.extract.source import DltSource
 from dlt.pipeline.pipeline import Pipeline
 
+from openhound.core.configuration import (
+    FileFormat,
+    TableFormat,
+    WriteDisposition,
+    WriterSettings,
+)
 from openhound.core.logging import logger_override
 from openhound.core.pipeline import BasePipeline
 from openhound.core.progress import Progress
@@ -22,6 +28,12 @@ DEFAULT_SCHEMA_CONTRACT = {
 
 
 class Collector(BasePipeline):
+    """Collect using resource dispositions unless explicitly overridden globally.
+
+    OpenHound resource/transformer decorators default to ``replace`` for full-state
+    snapshots. Resources created directly with DLT retain DLT's own defaults.
+    """
+
     def __init__(
         self,
         name: str,
@@ -29,11 +41,19 @@ class Collector(BasePipeline):
         resources: list[str] | None = None,
         progress: Progress = Progress.tqdm,
         schema_contract: dict | None = None,
+        file_format: FileFormat | str | None = None,
+        table_format: TableFormat | str | None = None,
+        write_disposition: WriteDisposition | None = None,
     ):
+        self.storage = WriterSettings.from_configuration(
+            file_format=file_format, table_format=table_format
+        )
+
         self.name = name
         self.output_path = output_path
         self.resources = resources if resources else []
         self.progress = progress
+        self.write_disposition = write_disposition
         self.schema_contract = (
             schema_contract if schema_contract is not None else DEFAULT_SCHEMA_CONTRACT
         )
@@ -67,8 +87,11 @@ class Collector(BasePipeline):
         logger_override.set_handler(self.name)
         return self._run(
             all_resources,
-            write_disposition="replace",
-            loader_file_format="jsonl",
+            write_disposition=self.write_disposition,
+            loader_file_format=self.storage.file_format.value,
+            table_format=(
+                self.storage.table_format.value if self.storage.table_format else None
+            ),
             schema_contract=self.schema_contract,
         )
 
