@@ -41,6 +41,23 @@ jobs:
             exit 1
           fi
 
+      # Commute parses image tags as strict SemVer, so candidate tags need the
+      # dash (0.5.0-rc9346008). The Python package version must be PEP 440
+      # (0.5.0rc9346008) for OpenHound's BHE version check, so drop the dash
+      # for the build argument only. Other tags pass through unchanged.
+      - name: Set package version
+        id: package-version
+        env:
+          IMAGE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$IMAGE_TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-(rc[0-9]+)$ ]]; then
+            PACKAGE_VERSION="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+          else
+            PACKAGE_VERSION="$IMAGE_TAG"
+          fi
+          echo "Image tag: $IMAGE_TAG; package version: $PACKAGE_VERSION"
+          echo "version=$PACKAGE_VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v6
 
@@ -85,4 +102,4 @@ jobs:
           sbom: true
           tags: ${{ steps.metadata.outputs.tags }}
           build-args: |
-            OPENHOUND_VERSION=${{ inputs.tag }}
+            OPENHOUND_VERSION=${{ steps.package-version.outputs.version }}
