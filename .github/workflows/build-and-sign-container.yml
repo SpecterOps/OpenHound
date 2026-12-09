@@ -77,14 +77,17 @@ jobs:
             type=raw,value=${{ matrix.latest_tag }},enable=${{ ! inputs.prerelease }}
             type=sha,format=short,prefix=release-,suffix=${{ matrix.suffix }},enable=${{ ! inputs.prerelease }}
 
-      # Commute tags are ECR-only. A stable release updates candidate tag.
-      - name: Generate ECR Candidate tag
+      # Commute tags are ECR-only. A stable release publishes the bare version
+      # tag that Commute's SemVer filter expects and moves candidate to the
+      # same digest.
+      - name: Generate ECR Commute tags
         id: ecr-candidate
         if: ${{ !inputs.prerelease && matrix.target == 'enterprise' }}
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # ratchet:docker/metadata-action@v5
         with:
           images: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}
           tags: |
+            type=raw,value=${{ steps.image-ref.outputs.clean_version }}
             type=raw,value=candidate
 
       - name: Set up QEMU
