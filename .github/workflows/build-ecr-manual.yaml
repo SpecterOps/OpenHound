@@ -1,13 +1,10 @@
-name: Build image for ECR
+name: Build enterprise candidate image for ECR
+run-name: Build image for ECR — ${{ inputs.tag }} — enterprise — candidate
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to use for building container image"
-        required: true
-        type: string
-      target:
-        description: "Dockerfile target for building (enterprise, cli, base)"
+        description: "Release-candidate tag, e.g. 0.6.0-rc1070100 (no v prefix). Also published as candidate."
         required: true
         type: string
 
@@ -17,9 +14,26 @@ permissions:
 
 jobs:
   push-to-ECR-registry:
-    name: Push Image to Docker Registry (${{ inputs.target }})
+    name: Push enterprise candidate image to ECR
     runs-on: ubuntu-latest
     steps:
+      # Commute parses image tags as strict SemVer, so the tag needs the dash
+      # (0.6.0-rc1070100). The Python package version must be PEP 440
+      # (0.6.0rc1070100) for OpenHound's BHE version check, so drop the dash
+      # for the build argument only.
+      - name: Validate tag and set package version
+        id: package-version
+        env:
+          IMAGE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$IMAGE_TAG" =~ ^((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))-(rc(0|[1-9][0-9]*))$ ]]; then
+            echo "::error::Expected an unprefixed release-candidate tag such as 0.6.0-rc1070100."
+            exit 1
+          fi
+          PACKAGE_VERSION="${BASH_REMATCH[1]}${BASH_REMATCH[5]}"
+          echo "Image tag: $IMAGE_TAG; package version: $PACKAGE_VERSION"
+          echo "version=$PACKAGE_VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v6
 
@@ -30,8 +44,10 @@ jobs:
           images: |
             ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}
           tags: |
-            type=raw,prefix=ecr-${{ inputs.target }},value=${{ inputs.tag }},enable=true
-            type=sha,format=short,prefix=ecr-${{ inputs.target }},enable=true
+            type=raw,value=${{ inputs.tag }}
+            type=raw,value=candidate
+            type=raw,prefix=ecr-enterprise,value=${{ inputs.tag }}
+            type=sha,format=short,prefix=ecr-enterprise
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -56,10 +72,10 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          target: ${{ inputs.target }}
+          target: enterprise
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: true
           tags: ${{ steps.metadata.outputs.tags }}
           build-args: |
-            OPENHOUND_VERSION=${{ inputs.tag }}
+            OPENHOUND_VERSION=${{ steps.package-version.outputs.version }}
