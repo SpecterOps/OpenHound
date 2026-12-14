@@ -88,6 +88,7 @@ def mock_bloodhound_api():
     app.state.job_started = False
     app.state.job_ended = False
     app.state.end_payload = None
+    app.state.job_end_status = 200
     app.state.collector_job_end_requests = []
     app.state.collector_job_end_statuses = []
     app.state.collector_job_claim_requests = []
@@ -197,8 +198,10 @@ def mock_bloodhound_api():
 
     @app.post("/api/v2/jobs/end")
     async def end_job(body: dict):
-        app.state.job_ended = True
         app.state.end_payload = body
+        if app.state.job_end_status != 200:
+            return Response(status_code=app.state.job_end_status)
+        app.state.job_ended = True
         return load_json("job_end.json")
 
     @app.post("/api/v2/collie-job-queue/{job_id}/end")
@@ -1184,6 +1187,25 @@ def test_poll_recovers_from_broken_process_pool(mock_service, mock_bloodhound_ap
     }
 
 
+def test_standard_poll_releases_closed_job_and_starts_next_job(
+    mock_service, mock_bloodhound_api
+):
+    state = mock_bloodhound_api.app.state
+    state.job_end_status = 404
+    failed = Future()
+    failed.set_exception(BrokenProcessPool("worker died"))
+    mock_service.worker.future = failed
+    mock_service.worker.job_running = 122
+
+    mock_service._poll()
+
+    assert state.end_payload["status"] == JobStatus.FAILED.value
+    assert state.jobs_current_requests == 0
+    assert state.start_payload == {"id": 123}
+    assert mock_service.worker.job_running == 123
+    assert mock_service.worker.future is not failed
+
+
 def test_start_job_recovers_when_submit_raises_broken_pool(
         mock_service, mock_bloodhound_api, monkeypatch
 ):
@@ -1616,7 +1638,11 @@ def test_collection_logs_include_extension_and_openhound_versions(monkeypatch, c
 @pytest.mark.parametrize("collection_error", [None, RuntimeError("collection failed")])
 @pytest.mark.parametrize(
     "report_error",
-    [BloodHoundHTTPError("unauthorized", 401), RuntimeError("refresh failed")],
+    [
+        BloodHoundHTTPError("unauthorized", 401),
+        BloodHoundHTTPError("temporarily unavailable", 503),
+        RuntimeError("refresh failed"),
+    ],
 )
 def test_completed_job_retries_reporting_without_losing_outcome(
     mock_service, monkeypatch, collection_error, report_error

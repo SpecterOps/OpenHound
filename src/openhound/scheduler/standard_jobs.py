@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import openhound.core.logging as openhound_logging
+from openhound.core.clients.bloodhound import BloodHoundHTTPError
 from openhound.core.clients.bloodhound_enterprise import BloodHoundEnterprise, JobStatus
 from openhound.core.clients.models.jobs import (
     Job,
@@ -111,12 +112,21 @@ class StandardJobs:
     def _handle_completed_job(self) -> None:
         result, failure = self.worker.completed_result()
         if failure is None:
-            self.client.end_job(
-                JobStatus.COMPLETE,
-                f"Collector '{self.worker.collector_name}' completed successfully",
-            )
+            status = JobStatus.COMPLETE
+            message = f"Collector '{self.worker.collector_name}' completed successfully"
         else:
-            self.client.end_job(JobStatus.FAILED, failure)
+            status = JobStatus.FAILED
+            message = failure
+        try:
+            self.client.end_job(status, message)
+        except BloodHoundHTTPError as error:
+            # BHE returns 404 when the client no longer has an assigned job.
+            if error.code != 404:
+                raise
+            logger.warning(
+                "BHE no longer has Standard Collection job %s; releasing the result.",
+                self.worker.job_running,
+            )
         self.worker.release(result)
 
     def check_management(self) -> ManagementOperation | None:
