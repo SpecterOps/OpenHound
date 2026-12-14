@@ -7,6 +7,7 @@ requires-python = ">=3.13"
 dependencies = [
     "alive-progress>=3.3.0",
     "dlt==1.26.0",
+    "meteorjson[orjson]>=3.13.0,<4",
     "duckdb==1.5.2",
     "griffe>=1.15.0",
     "griffe-fieldz>=0.5.0",
@@ -58,6 +59,10 @@ build-backend = 'hatchling.build'
 
 [tool.marimo.runtime]
 dotenv = [".env"]
+
+[tool.uv]
+# Exclude orjson, the additional "orjson" dependency of meteorjson adds import compatability
+exclude-dependencies = ["orjson"]
 
 [tool.ruff]
 exclude = ["src/openhound/cookiecutter-templates/*"]
