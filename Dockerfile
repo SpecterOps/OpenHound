@@ -45,8 +45,9 @@ ENV UV_PYTHON_DOWNLOADS=never
 ARG OPENHOUND_VERSION
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${OPENHOUND_VERSION}
 
-## Copy our project
-COPY --chown=nonroot:nonroot . /app
+## Copy only the source and metadata needed to build and run the project
+COPY --chown=nonroot:nonroot pyproject.toml uv.lock README.md LICENSE.md /app/
+COPY --chown=nonroot:nonroot src/ /app/src/
 WORKDIR /app
 
 ## Install the project dependencies
