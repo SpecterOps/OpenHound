@@ -16,6 +16,9 @@ from openhound.destinations.opengraph.destination import opengraph_file
 
 logger = logging.getLogger(__name__)
 
+# Work directory for collections that do not use a saved run.
+WORK_DIRECTORY = Path("/tmp/openhound")
+
 
 def extracted_resources(load_info: LoadInfo) -> list[str]:
     # DLT can return normally with terminal failures when deployment settings
@@ -33,7 +36,7 @@ def extracted_resources(load_info: LoadInfo) -> list[str]:
 # TODO: Evaluate using hamilton instead of hardcoding the dataflow. Hamilton should allow easier management for dataflows.
 def collect(extension: OpenHound, run: SavedRun | None = None) -> list[str]:
     load_info = extension.collector(
-        output_path=run.raw if run else Path("/tmp/openhound"),  # type: ignore
+        output_path=run.raw if run else WORK_DIRECTORY,  # type: ignore
         resources=[],  # type: ignore
         progress=Progress.log,  # type: ignore
     )
@@ -43,13 +46,13 @@ def collect(extension: OpenHound, run: SavedRun | None = None) -> list[str]:
 def preprocess(
     extension: OpenHound, run: SavedRun | None = None, *, recovery: bool = False
 ) -> list[str]:
-    output_file = Path("lookup.duckdb")
+    output_file = WORK_DIRECTORY / "lookup.duckdb"
     if run:
         output_file = (
             run.directory / "recovery" / "lookup.duckdb" if recovery else run.lookup
         )
     load_info = extension.preprocessor(
-        input_path=(run.raw if run else Path("/tmp/openhound")) / extension.name,
+        input_path=(run.raw if run else WORK_DIRECTORY) / extension.name,
         output_file=output_file,
         progress=Progress.log,  # type: ignore
     )
@@ -63,7 +66,7 @@ def convert(
     run: SavedRun | None = None,
     recovery: bool = False,
 ) -> list[str]:
-    options = {}
+    options = {"lookup_file": WORK_DIRECTORY / "lookup.duckdb"}
     if output_path is not None:
         options["output_path"] = output_path
     if run:
@@ -73,7 +76,7 @@ def convert(
             else run.lookup
         )
     load_info = extension.converter(
-        input_path=(run.raw if run else Path("/tmp/openhound")) / extension.name,
+        input_path=(run.raw if run else WORK_DIRECTORY) / extension.name,
         method=Method.write if output_path is not None else Method.ingest,  # type: ignore
         progress=Progress.log,  # type: ignore
         **options,
