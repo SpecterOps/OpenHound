@@ -1,0 +1,118 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: scheduler
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: scheduler-events
+rules:
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: scheduler-events
+subjects:
+  - kind: ServiceAccount
+    name: scheduler
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: scheduler-events
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fixture
+spec:
+  selector:
+    app: fixture
+  ports:
+    - port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fixture
+spec:
+  selector:
+    matchLabels:
+      app: fixture
+  template:
+    metadata:
+      labels:
+        app: fixture
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: fixture
+          image: docker.io/library/openhound:kind-lifecycle
+          imagePullPolicy: Never
+          command: [python, /smoke/lifecycle_fixture.py]
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+          volumeMounts:
+            - name: scripts
+              mountPath: /smoke
+      volumes:
+        - name: scripts
+          configMap:
+            name: lifecycle-fixtures
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scheduler
+spec:
+  selector:
+    matchLabels:
+      app: scheduler
+  template:
+    metadata:
+      labels:
+        app: scheduler
+    spec:
+      serviceAccountName: scheduler
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: scheduler
+          image: docker.io/library/openhound:kind-lifecycle
+          imagePullPolicy: Never
+          command: [python, /smoke/lifecycle_scheduler.py]
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+          env:
+            - {name: LOG_CONTAINER, value: "true"}
+            - {name: OPENHOUND__MANAGED, value: "true"}
+            - {name: OPENHOUND__AWS_SECRETS_MANAGER__SECRET_NAME, value: bootstrap}
+            - {name: OPENHOUND__AWS_SECRETS_MANAGER__POLL_INTERVAL, value: "1"}
+            - {name: DESTINATION__BLOODHOUNDENTERPRISE__COLLECTOR_NAME, value: kind-fixture}
+            - {name: DESTINATION__BLOODHOUNDENTERPRISE__URL, value: "http://fixture:8080"}
+            - {name: AWS_ENDPOINT_URL_SECRETS_MANAGER, value: "http://fixture:8080"}
+            - {name: AWS_DEFAULT_REGION, value: us-east-1}
+            - {name: AWS_ACCESS_KEY_ID, value: fixture-only}
+            - {name: AWS_SECRET_ACCESS_KEY, value: fixture-only}
+            - name: OPENHOUND_POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            - name: OPENHOUND_POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+            - name: OPENHOUND_POD_UID
+              valueFrom:
+                fieldRef: {fieldPath: metadata.uid}
+          volumeMounts:
+            - name: scripts
+              mountPath: /smoke
+      volumes:
+        - name: scripts
+          configMap:
+            name: lifecycle-fixtures

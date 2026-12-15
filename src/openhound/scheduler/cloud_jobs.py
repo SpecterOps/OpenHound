@@ -37,6 +37,11 @@ _CLOUD_END_MAX_BATCHES = 4
 # indefinitely when repeated attempts cannot get past the same staged file.
 _CLOUD_UPLOAD_RETRY_WINDOW_SECONDS = 30 * 60
 HEARTBEAT_INTERVAL = 300  # seconds between renewals of a running claim
+_CLAIM_LOST_NOTE = "Local collection stopped after losing its job claim"
+_OUTCOME_UNCONFIRMED_NOTE = (
+    "Collection finished, but BHE ended or reassigned the job before "
+    "confirming /end; outcome unconfirmed"
+)
 
 
 class CloudRuntimeUnavailableError(RuntimeError):
@@ -72,6 +77,10 @@ class PendingCloudEnd:
     retry_at: float = 0
     retry_delay: float = 30
     failed_batches: int = 0
+    failure_stage: str = "running the worker"
+    # Set when an /end attempt got no definitive answer. A later 404 then means
+    # BHE may already have recorded the outcome, not that the claim was lost.
+    end_may_have_committed: bool = False
 
 
 class CloudJobs:
@@ -331,7 +340,11 @@ class CloudJobs:
         # Retain the unresolved ID if reporting exhausts its retries. On the next
         # poll retry end, rather than claiming or retrieving another job.
         self._pending_cloud_failure = job_id
-        self._end_job(job_id, self._pending_cloud_failure_summary)
+        self._end_job(
+            job_id,
+            self._pending_cloud_failure_summary,
+            failure_stage="preparing credentials",
+        )
         self._pending_cloud_failure = None
         if self.status is not None:
             self.status.release(job_id)
@@ -413,7 +426,9 @@ class CloudJobs:
         try:
             self.worker.start(
                 job_id,
-                report_failure=partial(self._finish_job, job_id),
+                report_failure=partial(
+                    self._finish_job, job_id, failure_stage="starting the worker"
+                ),
                 params=params,
                 secrets=secrets,
                 cloud_collection=True,
@@ -434,7 +449,7 @@ class CloudJobs:
                 self._handle_completed_job(job_id)
             return self._active_job_id is None
         except CloudClaimLost:
-            self._abort_cloud_job(job_id)
+            self._resolve_lost_claim(job_id)
         except Exception as error:  # noqa: BLE001 - retain work without logging provider content
             action = "/end" if self._pending_end is not None else "job processing"
             logger.error(
@@ -460,7 +475,10 @@ class CloudJobs:
         try:
             self.client.heartbeat_cloud_collector_job(job_id)
         except Exception as error:  # noqa: BLE001
-            # Transient heartbeat failures must not stop collection.
+            # Transient heartbeat failures must not stop collection. BHE's
+            # heartbeat only matches a claimed or running job held by this
+            # client and answers 404 otherwise; it has no 409 for a claim held
+            # elsewhere, and 403 means the caller is not a client.
             if isinstance(error, BloodHoundHTTPError) and error.code == 404:
                 raise CloudClaimLost from None
             logger.info(
@@ -490,7 +508,15 @@ class CloudJobs:
                 return
             failure = self._upload_failure
         self.worker.release(result)
-        self._finish_job(job_id, failure)
+        self._finish_job(
+            job_id,
+            failure,
+            failure_stage=(
+                "uploading collection data"
+                if self._upload_failure is not None
+                else "running the worker"
+            ),
+        )
 
     def _deliver_result(self, job_id: str, result: Result) -> bool:
         """Return True when delivery is settled and the job can proceed to /end."""
@@ -622,20 +648,30 @@ class CloudJobs:
             if heartbeat is not None:
                 await heartbeat
 
-    def _finish_job(self, job_id: str, failure: str | None) -> None:
-        self._pending_end = PendingCloudEnd(job_id, failure)
+    def _finish_job(
+        self,
+        job_id: str,
+        failure: str | None,
+        *,
+        failure_stage: str = "running the worker",
+    ) -> None:
+        self._pending_end = PendingCloudEnd(
+            job_id, failure, failure_stage=failure_stage
+        )
         self._report_pending_end(self._pending_end)
 
     def _report_pending_end(self, pending: PendingCloudEnd) -> None:
         if time.monotonic() < pending.retry_at:
             return
         try:
-            self._end_job(pending.job_id, pending.failure_message)
-        except CloudClaimLost:
-            logger.info(
-                "Cloud Collection job %s claim lost during finalization.",
+            acknowledged = self._end_job(
                 pending.job_id,
+                pending.failure_message,
+                failure_stage=pending.failure_stage,
             )
+        except CloudClaimLost:
+            self._resolve_lost_claim(pending.job_id)
+            return
         except Exception:
             pending.failed_batches += 1
             if pending.failed_batches < _CLOUD_END_MAX_BATCHES:
@@ -647,9 +683,21 @@ class CloudJobs:
                 "BHE outcome is unconfirmed. Releasing the slot.",
                 pending.job_id,
             )
+            self._release_with_aborted(pending.job_id, _OUTCOME_UNCONFIRMED_NOTE)
+            return
+        if not acknowledged:
+            # /end answered 404: BHE no longer has this job claimed by us.
+            self._resolve_lost_claim(pending.job_id)
+            return
         self._clear_active_job(pending.job_id)
 
-    def _end_job(self, job_id: str, failure_message: str | None) -> None:
+    def _end_job(
+        self,
+        job_id: str,
+        failure_message: str | None,
+        *,
+        failure_stage: str = "running the worker",
+    ) -> bool:
         if self.status is not None:
             self.status.transition(job_id, "finalizing")
         outcome = (
@@ -657,7 +705,7 @@ class CloudJobs:
             if failure_message is None
             else CloudCollectorJobOutcome.FAILED
         )
-        self.client.end_cloud_collector_job(
+        acknowledged = self.client.end_cloud_collector_job(
             job_id,
             outcome,
             failure_message=failure_message,
@@ -665,24 +713,70 @@ class CloudJobs:
             dispatch=partial(self._send_end_request, job_id),
         )
         self.next_heartbeat_at = None
+        if acknowledged and self.status is not None:
+            self.status.emit(
+                "CollectionSucceeded"
+                if failure_message is None
+                else "CollectionFailed",
+                job_id=job_id,
+                extension=self.worker.collector_name,
+                note=(
+                    "Collection completed"
+                    if failure_message is None
+                    else f"Collection failed while {failure_stage}"
+                ),
+            )
+        return acknowledged
 
     def _send_end_request(
         self, job_id: str, send: Callable[[], requests.Response]
     ) -> requests.Response:
+        pending = self._pending_end
+        if pending is not None and pending.job_id != job_id:
+            pending = None
+
+        def attempt() -> requests.Response:
+            try:
+                return send()
+            except Exception as error:
+                if pending is not None and _end_may_have_committed(error):
+                    pending.end_may_have_committed = True
+                raise
+
         if self.next_heartbeat_at is None:
-            return send()
+            return attempt()
         # Only the signed HTTP attempt runs off-thread. The scheduler owns
         # credential refresh, claim checks, and the decision to send a retry.
         with ThreadPoolExecutor(max_workers=1) as executor:
-            response = executor.submit(send)
+            response = executor.submit(attempt)
             try:
                 while not response.done():
                     self._heartbeat_if_due(job_id)
                     wait((response,), timeout=self._heartbeat_delay())
             except CloudClaimLost:
-                response.cancel()
-                raise
+                if response.cancel():
+                    raise
+                # /end is already on the wire, and BHE may have accepted it
+                # before the heartbeat saw the job leave our claim. Waiting for
+                # its answer is intentional: it decides which Event we emit.
+                try:
+                    return response.result()
+                except Exception:  # noqa: BLE001 - any failed /end leaves the claim lost
+                    raise CloudClaimLost from None
             return response.result()
+
+    def _resolve_lost_claim(self, job_id: str) -> None:
+        """Release a job BHE no longer holds for us, with one terminal Event."""
+        pending = self._pending_end
+        if pending is None or not pending.end_may_have_committed:
+            self._abort_cloud_job(job_id)
+            return
+        logger.warning(
+            "Cloud Collection job %s left our claim after an unanswered /end; "
+            "BHE outcome is unconfirmed.",
+            job_id,
+        )
+        self._release_with_aborted(job_id, _OUTCOME_UNCONFIRMED_NOTE)
 
     def _abort_cloud_job(self, job_id: str) -> None:
         """Stop local work without reporting an outcome for a claim we no longer own."""
@@ -693,6 +787,18 @@ class CloudJobs:
             if self.worker.future is not None:
                 self.worker.abort()
         finally:
+            self._release_with_aborted(job_id, _CLAIM_LOST_NOTE)
+
+    def _release_with_aborted(self, job_id: str, note: str) -> None:
+        try:
+            if self.status is not None:
+                self.status.emit(
+                    "CollectionAborted",
+                    job_id=job_id,
+                    extension=self.worker.collector_name,
+                    note=note,
+                )
+        finally:
             self._clear_active_job(job_id)
 
     def _clear_active_job(self, job_id: str) -> None:
@@ -702,3 +808,10 @@ class CloudJobs:
         self._pending_end = None
         if self.status is not None:
             self.status.release(job_id)
+
+
+def _end_may_have_committed(error: Exception) -> bool:
+    """Whether an /end attempt failed without a definitive answer from BHE."""
+    if isinstance(error, BloodHoundHTTPError):
+        return error.code == 504
+    return isinstance(error, requests.RequestException)
