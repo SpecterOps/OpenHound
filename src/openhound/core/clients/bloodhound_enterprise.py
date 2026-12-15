@@ -1,22 +1,33 @@
 import base64
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import math
+import os
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 from urllib.parse import quote
 from uuid import UUID
 
+import httpx2
 import requests
 
 from openhound.core.clients.bhe_credentials import BHECredentials
-from openhound.core.clients.bloodhound import BloodHound, BloodHoundHTTPError
+from openhound.core.clients.bloodhound import (
+    BloodHound,
+    BloodHoundHTTPError,
+    RequestDispatcher,
+)
+from openhound.core.clients.cloud_upload_transport import (
+    create_cloud_upload_client,
+    sign_upload_headers_async,
+)
 from openhound.core.clients.models.jobs import (
     ArtifactUploadSession,
     CollectorJob,
@@ -41,6 +52,10 @@ class JobStatus(str, Enum):
 class CloudCollectorJobOutcome(str, Enum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+
+
+class CloudClaimLost(RuntimeError):
+    """A heartbeat before or during a request found the claim was revoked."""
 
 
 CLOUD_JOB_AVAILABLE_CONNECT_TIMEOUT_SECONDS = 10
@@ -92,11 +107,16 @@ class BloodHoundEnterprise(BloodHound):
         body: bytes | BinaryIO | None = None,
         extra_headers: dict[str, str] | None = None,
         timeout: tuple[float, float] | None = None,
+        *,
+        before_attempt: Callable[[], None] | None = None,
+        dispatch: RequestDispatcher | None = None,
     ):
         """Make a BHE request, retrying once after a 401 if refresh is configured."""
         position = (
             body.tell() if body is not None and not isinstance(body, bytes) else None
         )
+        if before_attempt is not None:
+            before_attempt()
         try:
             return super().request(
                 method=method,
@@ -104,6 +124,7 @@ class BloodHoundEnterprise(BloodHound):
                 body=body,
                 extra_headers=extra_headers,
                 timeout=timeout,
+                dispatch=dispatch,
             )
         except BloodHoundHTTPError as error:
             if error.code != 401 or self._credential_refresh is None:
@@ -111,17 +132,28 @@ class BloodHoundEnterprise(BloodHound):
 
         if body is not None and not isinstance(body, bytes) and position is not None:
             body.seek(position)
-        logger.info("BHE authentication failed; refreshing Cloud Collection credentials.")
-        credentials = self._credential_refresh()
-        self.token_key = credentials.token_key
-        self.token_id = credentials.token_id
+        self._refresh_credentials()
+        if before_attempt is not None:
+            before_attempt()
         return super().request(
             method=method,
             path=path,
             body=body,
             extra_headers=extra_headers,
             timeout=timeout,
+            dispatch=dispatch,
         )
+
+    def _refresh_credentials(self) -> bool:
+        if self._credential_refresh is None:
+            return False
+        logger.info(
+            "BHE authentication failed; refreshing Cloud Collection credentials."
+        )
+        credentials = self._credential_refresh()
+        self.token_key = credentials.token_key
+        self.token_id = credentials.token_id
+        return True
 
     # Standard Collection jobs
     @property
@@ -246,28 +278,78 @@ class BloodHoundEnterprise(BloodHound):
             ),
         )
 
-    def upload_cloud_collector_job_data(
+    async def upload_cloud_collector_job_data(
         self,
-        collector_job_id: UUID | str,
-        data: bytes | BinaryIO,
-        content_type: str = "application/json",
-        content_encoding: str | None = None,
+        job_id: UUID | str,
+        data: BinaryIO,
+        before_dispatch: Callable[[], Awaitable[None] | None],
     ) -> None:
-        """Upload one data file for a running job before reporting its outcome.
+        """Send one staged file, checking the claim after signing each POST.
 
-        Media type and encoding must match the supplied file.
+        A heartbeat can rotate credentials while the file is being signed or sent.
+        Re-sign with those credentials before spending the upload's one 401 refresh.
         """
-        job_id = UUID(str(collector_job_id))
-        headers = {"Content-Type": content_type}
-        if content_encoding is not None:
-            headers["Content-Encoding"] = content_encoding
-        self.request(
-            method="POST",
-            path=f"/api/v2/collie-job-queue/{job_id}/ingest",
-            body=data,
-            extra_headers=headers,
-            timeout=(10, 120),
-        )
+        path = f"/api/v2/collie-job-queue/{UUID(str(job_id))}/ingest"
+        url = httpx2.URL(self.base_uri + path)
+        position = data.tell()
+        length = data.seek(0, os.SEEK_END) - position
+
+        async def chunks():
+            while chunk := data.read(1024 * 1024):
+                yield chunk
+
+        async def check_claim() -> None:
+            check = before_dispatch()
+            if inspect.isawaitable(check):
+                await check
+
+        async with create_cloud_upload_client(url) as http:
+            refreshed = False
+            redirects = 0
+            while True:
+                data.seek(position)
+                credentials = self.token_id, self.token_key
+                headers = await sign_upload_headers_async(
+                    self._signed_headers, path, data
+                )
+                headers["Content-Length"] = str(length)
+                await check_claim()
+                if credentials != (self.token_id, self.token_key):
+                    # The heartbeat refreshed credentials after we signed this file.
+                    continue
+                response = await http.post(url, headers=headers, content=chunks())
+                if response.is_success:
+                    return
+                redirect_url = self._staged_upload_redirect(response)
+                if redirect_url is not None and redirects < http.max_redirects:
+                    url = redirect_url
+                    path = url.raw_path.decode("ascii")
+                    redirects += 1
+                    continue
+                if response.status_code == 401:
+                    # Finish any concurrent heartbeat refresh before rotating here.
+                    await check_claim()
+                    if credentials != (self.token_id, self.token_key):
+                        # A heartbeat rotated credentials while the POST was in flight.
+                        continue
+                    if not refreshed and self._refresh_credentials():
+                        refreshed = True
+                        continue
+                raise BloodHoundHTTPError(
+                    "Cloud Collection upload failed", response.status_code
+                )
+
+    @staticmethod
+    def _staged_upload_redirect(response: httpx2.Response) -> httpx2.URL | None:
+        """Replay signed POSTs only for method-preserving, same-origin redirects."""
+        redirect = response.next_request
+        if (
+            response.status_code in (307, 308)
+            and redirect is not None
+            and redirect.url.origin == response.url.origin
+        ):
+            return redirect.url
+        return None
 
     def end_cloud_collector_job(
         self,
@@ -275,6 +357,9 @@ class BloodHoundEnterprise(BloodHound):
         outcome: CloudCollectorJobOutcome,
         failure_message: str | None = None,
         metadata: dict[str, Any] | None = None,
+        *,
+        before_attempt: Callable[[], None] | None = None,
+        dispatch: RequestDispatcher | None = None,
     ) -> None:
         """Report a job's final outcome, retrying transient request failures."""
         path = f"/api/v2/collie-job-queue/{job_id}/end"
@@ -313,11 +398,15 @@ class BloodHoundEnterprise(BloodHound):
                     method="POST",
                     path=path,
                     body=body,
+                    before_attempt=before_attempt,
+                    dispatch=dispatch,
                     timeout=(
                         CLOUD_JOB_END_CONNECT_TIMEOUT_SECONDS,
                         CLOUD_JOB_END_READ_TIMEOUT_SECONDS,
                     ),
                 )
+            except CloudClaimLost:
+                raise
             except Exception as error:  # noqa: BLE001 - redact provider errors
                 if isinstance(error, BloodHoundHTTPError) and error.code == 404:
                     logger.info(

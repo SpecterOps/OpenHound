@@ -6,7 +6,7 @@ import os
 import shutil
 import signal
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, MutableSequence
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import nullcontext
@@ -45,6 +45,14 @@ class ExtensionNotFoundError(Exception):
 
 
 @dataclass
+class CloudStaging:
+    temporary: Path
+    # A manager-backed list in the scheduler: publish the saved graph path
+    # before conversion, even if the worker never returns its Result.
+    saved_graphs: MutableSequence[Path] = field(default_factory=list)
+
+
+@dataclass
 class Result:
     results: dict
     job_id: int | str
@@ -71,7 +79,7 @@ def _subprocess_collect(
     job_id: int | str,
     params: dict[str, Any] | None = None,
     secrets: dict[str, Any] | None = None,
-    cloud_collection: bool = False,
+    staging: CloudStaging | None = None,
     environment: JobEnvironment | None = None,
     *,
     on_phase: Callable[[str], None] | None = None,
@@ -92,7 +100,7 @@ def _subprocess_collect(
     ):
         try:
             return _configured_worker_collect(
-                collector_name, job_id, params, secrets, cloud_collection, on_phase
+                collector_name, job_id, params, secrets, staging, on_phase
             )
         except CloudConfigurationError:
             # AWS failures were diagnosed inside the SDK logging controls;
@@ -104,7 +112,7 @@ def _subprocess_collect(
             raise
         except Exception:
             logger.exception("Collection worker failed")
-            if cloud_collection:
+            if staging is not None:
                 raise CloudConfigurationError(
                     "Cloud Collection failed; check worker logs"
                 ) from None
@@ -127,7 +135,7 @@ def _configured_worker_collect(
     job_id: int | str,
     params: dict[str, Any] | None,
     secrets: dict[str, Any] | None,
-    cloud_collection: bool,
+    staging: CloudStaging | None,
     on_phase: Callable[[str], None] | None = None,
 ) -> Result:
     configured = params is not None or secrets is not None
@@ -137,7 +145,7 @@ def _configured_worker_collect(
     #  design is agreed; worker isolation and safe logging remain platform-owned.
     configure = (
         cloud_collection_configuration
-        if cloud_collection and collector_name == "aws"
+        if staging is not None and collector_name == "aws"
         else cloud_job_configuration
     )
     configuration = (
@@ -146,15 +154,13 @@ def _configured_worker_collect(
     # Install configuration before importing collectors or constructing pipelines:
     # both can resolve DLT settings. Always remove it, including on worker failure.
     with configuration:
-        if on_phase is None:
-            return _collect_in_worker(collector_name, job_id, cloud_collection)
-        return _collect_in_worker(collector_name, job_id, cloud_collection, on_phase)
+        return _collect_in_worker(collector_name, job_id, staging, on_phase)
 
 
 def _collect_in_worker(
     collector_name: str,
     job_id: int | str,
-    cloud_collection: bool,
+    staging: CloudStaging | None,
     on_phase: Callable[[str], None] | None = None,
 ) -> Result:
     available_collectors = CollectorManager.from_entrypoint()
@@ -191,19 +197,16 @@ def _collect_in_worker(
                     collector=collector.name,
                     collector_version=collector_version,
                     job_id=job_id,
-                    mode="write" if cloud_collection else "ingest",
+                    mode="write" if staging is not None else "ingest",
                     bhe_url=dlt.config.get("destination.bloodhoundenterprise.url", str),
                 )
                 if runs_directory
                 else None
             )
-            output_path = None
-            if cloud_collection:
-                output_path = (
-                    saved_run.graph
-                    if saved_run
-                    else Path(tempfile.mkdtemp(prefix="openhound-job-"))
-                )
+            output_path = staging.temporary if staging is not None else None
+            if saved_run and staging is not None:
+                output_path = saved_run.graph
+                staging.saved_graphs.append(output_path)
             if saved_run:
                 logger.info(
                     "Persisting job %s in saved run %s", job_id, saved_run.directory
@@ -245,6 +248,7 @@ class CollectionWorker:
         self.status = status
         self.job_running: int | str | None = None
         self.future: Future[Result] | None = None
+        self._staging: CloudStaging | None = None
         self._phase_queue: Any = None
         self._phase_listener: Thread | None = None
         self._worker_context = multiprocessing.get_context("spawn")
@@ -305,14 +309,22 @@ class CollectionWorker:
                 report_worker_phase, self._phase_queue, attempt
             )
         try:
+            if cloud_collection:
+                # A killed worker may never return its Result with the output path.
+                manager = self._worker_logging.manager
+                assert manager is not None
+                saved_graphs = manager.list()
+                self._staging = CloudStaging(
+                    Path(tempfile.mkdtemp(prefix="openhound-job-")), saved_graphs
+                )
             self.future = self.executor.submit(
                 _subprocess_collect,
                 self.collector_name,
                 job_id,
                 dict(params or {}) if cloud_collection else None,
                 dict(secrets or {}) if cloud_collection else None,
-                *((True,) if cloud_collection else ()),
-                *((dict(environment),) if cloud_collection and environment else ()),
+                self._staging,
+                dict(environment) if cloud_collection and environment else None,
                 **options,
             )
         except BrokenProcessPool:
@@ -398,13 +410,28 @@ class CollectionWorker:
         logger.info(f"Job {result.job_id} completed successfully, notifying BHE.")
         return result, None
 
-    def release(self, result: Result | None = None) -> None:
+    def release(self, result: Result | None = None, *, claim_lost: bool = False) -> None:
         """Discard the finished job and any staged output supplied by its handler."""
+        paths = set()
+        if self._staging is not None:
+            paths.add(self._staging.temporary)
+            if claim_lost:
+                try:
+                    paths.update(self._staging.saved_graphs)
+                except Exception:  # noqa: BLE001 - manager proxy may be unavailable
+                    logger.warning(
+                        "Unable to read saved graph paths for job %s.", self.job_running
+                    )
         if result is not None and result.output_path is not None:
+            paths.add(result.output_path)
+        for path in paths:
             try:
-                shutil.rmtree(result.output_path)
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                pass
             except OSError:
-                logger.exception("Unable to remove output for job %s.", result.job_id)
+                logger.exception("Unable to remove output for job %s.", self.job_running)
+        self._staging = None
         self.future = None
         self.job_running = None
 
@@ -431,12 +458,14 @@ class CollectionWorker:
                 and future.exception() is None
             ):
                 result = future.result()
-            self.release(result)
+            self.release(result, claim_lost=True)
             self.executor = self._create_executor()
 
     def close(self) -> None:
         try:
             self.executor.shutdown(wait=True, cancel_futures=True)
+            if self._staging is not None:
+                self.release()
         finally:
             try:
                 if self._phase_listener is not None:

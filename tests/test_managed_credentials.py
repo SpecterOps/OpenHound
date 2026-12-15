@@ -119,18 +119,19 @@ def test_collection_sdk_failures_keep_safe_diagnostics(caplog, wrapped, sdk_erro
     assert record.levelno == logging.ERROR
     assert record.sdk_exception_type == type(failure).__name__
     assert "test_collection_sdk_failures_keep_safe_diagnostics" in record.getMessage()
-    assert (
+    expected_reason = (
         "parameter validation failed"
         if sdk_error
         else "AssumeRole returned AccessDenied"
-    ) in record.getMessage()
+    )
+    assert expected_reason in record.getMessage()
+    assert expected_reason in str(error.value)
     if wrapped:
         assert "RuntimeError" in record.getMessage()
     for value in (supplied_key, supplied_secret, temporary_secret):
         assert value not in caplog.text
         assert all(value not in repr(r.__dict__) for r in caplog.records)
         assert value not in "".join(traceback.format_exception(error.value))
-    assert str(error.value) == "Cloud Collection failed; check worker logs"
 
 
 @pytest.mark.parametrize("failed", [False, True], ids=["success", "failure"])
