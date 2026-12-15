@@ -16,6 +16,9 @@ from openhound.destinations.opengraph.destination import opengraph_file
 
 logger = logging.getLogger(__name__)
 
+# Work directory for collections that do not use a saved run.
+WORK_DIRECTORY = Path("/tmp/openhound")
+
 
 def extracted_resources(load_info: LoadInfo) -> list[str]:
     # DLT can return normally with terminal failures when deployment settings
@@ -33,7 +36,7 @@ def extracted_resources(load_info: LoadInfo) -> list[str]:
 # TODO: Evaluate using hamilton instead of hardcoding the dataflow. Hamilton should allow easier management for dataflows.
 def collect(extension: OpenHound, run: SavedRun | None = None) -> list[str]:
     load_info = extension.collector(
-        output_path=run.raw if run else Path("/tmp/openhound"),  # type: ignore
+        output_path=run.raw if run else WORK_DIRECTORY,  # type: ignore
         resources=[],  # type: ignore
         progress=Progress.log,  # type: ignore
     )
@@ -41,15 +44,15 @@ def collect(extension: OpenHound, run: SavedRun | None = None) -> list[str]:
 
 
 def preprocess(
-        extension: OpenHound, run: SavedRun | None = None, *, recovery: bool = False
+    extension: OpenHound, run: SavedRun | None = None, *, recovery: bool = False
 ) -> list[str]:
-    output_file = Path("/tmp/openhound/lookup.duckdb")
+    output_file = WORK_DIRECTORY / "lookup.duckdb"
     if run:
         output_file = (
             run.directory / "recovery" / "lookup.duckdb" if recovery else run.lookup
         )
     load_info = extension.preprocessor(
-        input_path=(run.raw if run else Path("/tmp/openhound")) / extension.name,
+        input_path=(run.raw if run else WORK_DIRECTORY) / extension.name,
         output_file=output_file,
         progress=Progress.log,  # type: ignore
     )
@@ -57,15 +60,13 @@ def preprocess(
 
 
 def convert(
-        extension: OpenHound,
-        output_path: Path | None = None,
-        *,
-        run: SavedRun | None = None,
-        recovery: bool = False,
+    extension: OpenHound,
+    output_path: Path | None = None,
+    *,
+    run: SavedRun | None = None,
+    recovery: bool = False,
 ) -> list[str]:
-    options = {
-        "lookup_file": Path("/tmp/openhound/lookup.duckdb"),
-    }
+    options = {"lookup_file": WORK_DIRECTORY / "lookup.duckdb"}
     if output_path is not None:
         options["output_path"] = output_path
     if run:
@@ -75,7 +76,7 @@ def convert(
             else run.lookup
         )
     load_info = extension.converter(
-        input_path=(run.raw if run else Path("/tmp/openhound")) / extension.name,
+        input_path=(run.raw if run else WORK_DIRECTORY) / extension.name,
         method=Method.write if output_path is not None else Method.ingest,  # type: ignore
         progress=Progress.log,  # type: ignore
         **options,
@@ -84,11 +85,11 @@ def convert(
 
 
 def pipeline(
-        extension: OpenHound,
-        output_path: Path | None = None,
-        *,
-        saved_run: SavedRun | None = None,
-        on_phase: Callable[[str], None] | None = None,
+    extension: OpenHound,
+    output_path: Path | None = None,
+    *,
+    saved_run: SavedRun | None = None,
+    on_phase: Callable[[str], None] | None = None,
 ) -> dict[str, list[str]]:
     if saved_run is not None:
         return _saved_pipeline(extension, saved_run, output_path, on_phase=on_phase)
@@ -115,11 +116,11 @@ def pipeline(
 
 
 def _saved_pipeline(
-        extension: OpenHound,
-        run: SavedRun,
-        output_path: Path | None,
-        *,
-        on_phase: Callable[[str], None] | None = None,
+    extension: OpenHound,
+    run: SavedRun,
+    output_path: Path | None,
+    *,
+    on_phase: Callable[[str], None] | None = None,
 ) -> dict[str, list[str]]:
     """Checkpoint each original phase and retain its workspace on failure."""
     with run.locked(), run.configuration():
@@ -171,7 +172,7 @@ def _saved_pipeline(
 
 
 def resume_saved_run(
-        extension: OpenHound, run: SavedRun, *, normalize_workers: int = 1
+    extension: OpenHound, run: SavedRun, *, normalize_workers: int = 1
 ) -> Path:
     """Recover to local graph files, preserving original ingest/job state.
 
@@ -186,9 +187,9 @@ def resume_saved_run(
         if extension.name != manifest.collector:
             raise ValueError("Collector does not match the saved run")
         if (
-                manifest.openhound_version != openhound.__version__
-                or manifest.dlt_version != version("dlt")
-                or manifest.collector_version != getattr(extension, "package_version", None)
+            manifest.openhound_version != openhound.__version__
+            or manifest.dlt_version != version("dlt")
+            or manifest.collector_version != getattr(extension, "package_version", None)
         ):
             raise ValueError(
                 "Use the same OpenHound, DLT, and collector versions as the saved run"
