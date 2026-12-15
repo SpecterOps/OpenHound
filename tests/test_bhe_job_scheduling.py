@@ -1269,11 +1269,7 @@ def test_scheduler_ingest_opengraph(
 ):
     """Run the DLT pipeline with the openhound-sample collector + check the amount of ingested nodes + edges"""
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / ".dlt"))
-    monkeypatch.setattr(
-        scheduler_worker.dataflow,
-        "Path",
-        lambda value: tmp_path if value == "/tmp/openhound" else Path(value),
-    )
+    monkeypatch.setattr(scheduler_worker.dataflow, "WORK_DIRECTORY", tmp_path)
     monkeypatch.setenv(
         "DESTINATION__BLOODHOUNDENTERPRISE__URL", "http://localhost:8000"
     )
@@ -4793,11 +4789,7 @@ def test_cloud_collection_stages_then_uploads_before_job_end(
     monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__SOFTWARE_PER_COMPUTER", "2")
     if saved_runs:
         monkeypatch.setenv("OPENHOUND__RUNS_DIRECTORY", str(tmp_path / "runs"))
-    monkeypatch.setattr(
-        scheduler_worker.dataflow,
-        "Path",
-        lambda value: tmp_path if value == "/tmp/openhound" else Path(value),
-    )
+    monkeypatch.setattr(scheduler_worker.dataflow, "WORK_DIRECTORY", tmp_path)
     job_id = "6bc0857e-9d9b-48c6-bbd8-77a31c5d351d"
     result = _subprocess_collect("sample", job_id, cloud_collection=True)
     assert result.data_files
