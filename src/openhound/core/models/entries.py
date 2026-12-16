@@ -87,11 +87,12 @@ class EdgeProperties(BaseModel):
     composed: bool = False
     traversable: bool | None = None
 
-    @field_validator("traversable")
-    @classmethod
-    def discard_traversable(cls, value: bool | None) -> None:
-        """Accept but discard legacy traversable properties"""
-        return None  # noqa: RET501 - Pydantic validators return the normalized value.
+    # The property will be discarded in a future change
+    # @field_validator("traversable")
+    # @classmethod
+    # def discard_traversable(cls, value: bool | None) -> bool | None:
+    #     """Accept but discard legacy traversable properties"""
+    #     return None
 
 
 class Edge(BaseModel):
