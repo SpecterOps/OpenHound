@@ -1,4 +1,4 @@
-"""Managed BHE credential retrieval and validation."""
+"""Cloud Collection BHE credential retrieval and validation."""
 
 import logging
 import time
@@ -103,7 +103,7 @@ class AWSBHECredentials:
                 return self._load_credentials()
             except Exception as error:  # noqa: BLE001 - bootstrap retries all reader failures
                 # AWS errors can be transient, and an absent or not-yet-populated
-                # secret is expected while a managed deployment is provisioning.
+                # secret is expected while a Cloud Collection deployment is provisioning.
                 logger.warning(
                     "Cannot load bootstrap BHE credentials from secret %s: %s. "
                     "Retrying bootstrap retrieval in %s seconds.",

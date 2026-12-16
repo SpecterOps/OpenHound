@@ -1,20 +1,45 @@
+"""Container entry point for the BloodHound Enterprise scheduler."""
+
 import logging
 import signal
 
 import dlt
-import typer
 
 from openhound import config
 from openhound.core.clients.bhe_credentials import AWSBHECredentials
-from openhound.scheduler.service import Service
+from openhound.scheduler.service import POLL_INTERVAL, Service
 from openhound.scheduler.status import SchedulerStatus, serve_status
 
 logger = logging.getLogger(__name__)
 
-service = typer.Typer()
+
+def start() -> None:
+    """Select the mode before loading its credentials and starting the service."""
+    if not config.is_cloud_collection():
+        _start_standard()
+    else:
+        _start_cloud_collection()
 
 
-def _start_managed() -> None:
+def _start_standard() -> None:
+    """Start Standard Collection with the deployment's configured BHE credentials."""
+    bhe_uri = dlt.config["destination.bloodhoundenterprise.url"]
+    collector_name = dlt.config["destination.bloodhoundenterprise.collector_name"]
+    token_key = dlt.secrets["destination.bloodhoundenterprise.token_key"]
+    token_id = dlt.secrets["destination.bloodhoundenterprise.token_id"]
+    logger.info("Initializing service for collector '%s'.", collector_name)
+    Service(
+        bhe_uri=bhe_uri,
+        token_key=token_key,
+        token_id=token_id,
+        collector_name=collector_name,
+        interval=POLL_INTERVAL,
+        cloud_collection=False,
+    ).start()
+
+
+def _start_cloud_collection() -> None:
+    """Bootstrap a SpecterOps-hosted Cloud Collection beta deployment."""
     status = SchedulerStatus()
 
     def request_shutdown(signum, frame):
@@ -28,10 +53,10 @@ def _start_managed() -> None:
             collector_name = dlt.config[
                 "destination.bloodhoundenterprise.collector_name"
             ]
-            managed_config = config.get_managed_bhe_config()
-            credentials = AWSBHECredentials(managed_config.secret_name)
+            cloud_config = config.get_cloud_bhe_config()
+            credentials = AWSBHECredentials(cloud_config.secret_name)
             current_credentials = credentials.poll_until_available(
-                managed_config.poll_interval,
+                cloud_config.poll_interval,
                 wait_for_shutdown=status.wait_for_shutdown,
             )
             if current_credentials is None or status.draining:
@@ -43,34 +68,14 @@ def _start_managed() -> None:
                 token_key=current_credentials.token_key,
                 token_id=current_credentials.token_id,
                 collector_name=collector_name,
-                interval=managed_config.poll_interval,
+                interval=cloud_config.poll_interval,
                 credential_refresh=credentials.refresh,
-                managed=True,
+                cloud_collection=True,
                 status=status,
             ).start()
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-
-
-def start():
-    if config.is_managed():
-        _start_managed()
-        return
-
-    bhe_uri = dlt.config["destination.bloodhoundenterprise.url"]
-    collector_name = dlt.config["destination.bloodhoundenterprise.collector_name"]
-    token_key = dlt.secrets["destination.bloodhoundenterprise.token_key"]
-    token_id = dlt.secrets["destination.bloodhoundenterprise.token_id"]
-    logger.info("Initializing service for collector '%s'.", collector_name)
-    Service(
-        bhe_uri=bhe_uri,
-        token_key=token_key,
-        token_id=token_id,
-        collector_name=collector_name,
-        interval=30,
-        credential_refresh=None,
-    ).start()
 
 
 if __name__ == "__main__":

@@ -182,10 +182,10 @@ def test_file_formatter_selection():
     )
 
 
-def test_managed_mode_writes_structured_file_logs(
+def test_cloud_mode_writes_structured_file_logs(
     tmp_path, monkeypatch, no_log_format_override
 ):
-    """Managed mode should default rotating file logs to newline-delimited JSON."""
+    """Cloud Collection defaults rotating file logs to newline-delimited JSON."""
     monkeypatch.setenv("OPENHOUND__MANAGED", "true")
     monkeypatch.setenv("RUNTIME__LOG_PATH", str(tmp_path))
     custom_logger = CustomLogger("managed.log", base_path=str(tmp_path))
@@ -216,8 +216,8 @@ def test_managed_mode_writes_structured_file_logs(
         custom_logger.dlt_logger.handlers.clear()
 
 
-def test_explicit_log_format_overrides_managed_default(tmp_path, monkeypatch):
-    """Operators can retain the existing runtime override in managed mode."""
+def test_explicit_log_format_overrides_cloud_default(tmp_path, monkeypatch):
+    """Operators can override the Cloud Collection log format."""
     monkeypatch.setenv("OPENHOUND__MANAGED", "true")
     monkeypatch.setenv("RUNTIME__LOG_FORMAT", "text")
     monkeypatch.setenv("RUNTIME__LOG_PATH", str(tmp_path))
@@ -539,7 +539,7 @@ def _spawned_log_collection(
     from dlt.common import logger as dlt_logger
 
     from openhound.core.logging import logger_override
-    from openhound.scheduler import service
+    from openhound.scheduler import worker
 
     def collect(*args):
         directory = Path(os.environ["WORKER_TEST_DIRECTORY"])
@@ -587,10 +587,10 @@ def _spawned_log_collection(
         logging.getLogger("botocore.worker_test").debug("forbidden-sdk-response")
         if params.get("test", {}).get("fail"):
             raise RuntimeError(f"worker failure {WORKER_SECRET}")
-        return service.Result({}, job_id)
+        return worker.Result({}, job_id)
 
-    service._collect_in_worker = collect
-    return service._subprocess_collect(
+    worker._collect_in_worker = collect
+    return worker._subprocess_collect(
         collector, job_id, params, credentials, managed, environment
     )
 
@@ -613,24 +613,28 @@ def logging_scheduler(configured_logger, monkeypatch):
     from openhound.scheduler.service import Service
 
     monkeypatch.setattr(openhound_logging, "logger_override", configured_logger)
-    scheduler = Service("https://bhe.example.test", "token", "id", "aws", managed=False)
-    monkeypatch.setattr(scheduler.client, "start_collector_job", lambda job_id: None)
+    scheduler = Service(
+        "https://bhe.example.test", "token", "id", "aws", cloud_collection=True
+    )
     monkeypatch.setattr(
-        scheduler.client, "end_managed_job", lambda *args, **kwargs: None
+        scheduler.client, "start_cloud_collector_job", lambda job_id: None
+    )
+    monkeypatch.setattr(
+        scheduler.client, "end_cloud_collector_job", lambda *args, **kwargs: None
     )
     try:
         yield scheduler
     finally:
-        scheduler.executor.shutdown(wait=True, cancel_futures=True)
-        scheduler._worker_logging.close()
+        scheduler.worker.close()
 
 
 def test_real_spawned_worker_routes_redacted_records_and_survives_replacement(
     logging_scheduler, configured_logger, tmp_path, monkeypatch
 ):
-    from openhound.scheduler.configuration import ManagedConfigurationError
+    from openhound.scheduler.configuration import CloudConfigurationError
 
     scheduler = logging_scheduler
+    worker = scheduler.worker
     records = []
 
     class ParentOnlyHandler(logging.Handler):
@@ -639,13 +643,13 @@ def test_real_spawned_worker_routes_redacted_records_and_survives_replacement(
 
     handler = ParentOnlyHandler()
     logging.getLogger().addHandler(handler)
-    listener_thread = scheduler._worker_logging.listener._thread
-    manager_process = scheduler._worker_logging.manager._process
+    listener_thread = worker._worker_logging.listener._thread
+    manager_process = worker._worker_logging.manager._process
     try:
         for index in range(3):
             if index == 2:
-                scheduler._reset_executor()
-            executor = scheduler.executor
+                worker._reset_executor()
+            executor = worker.executor
             submit = executor.submit
             with monkeypatch.context() as patch:
                 patch.setattr(
@@ -655,7 +659,7 @@ def test_real_spawned_worker_routes_redacted_records_and_survives_replacement(
                         _spawned_log_collection, *args
                     ),
                 )
-                scheduler.run_claimed_job(
+                scheduler.jobs.run_claimed_job(
                     f"job-{index}",
                     {"test": {"fail": index == 1}},
                     {},
@@ -666,19 +670,19 @@ def test_real_spawned_worker_routes_redacted_records_and_survives_replacement(
                     },
                 )
             if index == 1:
-                with pytest.raises(ManagedConfigurationError) as error:
-                    scheduler.future.result(timeout=30)
+                with pytest.raises(CloudConfigurationError) as error:
+                    worker.future.result(timeout=30)
                 assert WORKER_SECRET not in str(error.value)
             else:
-                assert scheduler.future.result(timeout=30).job_id == f"job-{index}"
-            scheduler._handle_completed_job(scheduler.future)
+                assert worker.future.result(timeout=30).job_id == f"job-{index}"
+            scheduler.jobs._handle_completed_job(f"job-{index}")
         scheduler._shutdown()
         assert not listener_thread.is_alive()
         assert not manager_process.is_alive()
-        assert scheduler._worker_logging.listener is None
-        assert scheduler._worker_logging.manager is None
+        assert worker._worker_logging.listener is None
+        assert worker._worker_logging.manager is None
         # Closing twice is safe, including after Service shutdown.
-        scheduler._worker_logging.close()
+        worker._worker_logging.close()
 
         core = [
             record
@@ -757,7 +761,8 @@ def test_worker_logging_abrupt_termination_and_shutdown_do_not_hang(
     logging_scheduler, claim_lost, tmp_path
 ):
     scheduler = logging_scheduler
-    listener_thread = scheduler._worker_logging.listener._thread
+    worker = scheduler.worker
+    listener_thread = worker._worker_logging.listener._thread
     if claim_lost:
         ready = threading.Event()
 
@@ -769,27 +774,27 @@ def test_worker_logging_abrupt_termination_and_shutdown_do_not_hang(
         handler = ReadyHandler()
         logging.getLogger().addHandler(handler)
         try:
-            future = scheduler.executor.submit(_spawned_busy_logger)
-            scheduler.future = future
+            future = worker.executor.submit(_spawned_busy_logger)
+            worker.future = future
             assert ready.wait(30), "worker did not begin forwarding records"
             # Kill a live producer while it is continuously forwarding records,
             # rather than only exercising orderly queue submissions before exit.
-            scheduler._abort_managed_job("job")
+            scheduler.jobs._abort_cloud_job("job")
             with pytest.raises(BrokenProcessPool):
                 future.result(timeout=30)
         finally:
             logging.getLogger().removeHandler(handler)
     else:
-        scheduler.future = scheduler.executor.submit(_spawned_log_then_die)
+        worker.future = worker.executor.submit(_spawned_log_then_die)
         with pytest.raises(BrokenProcessPool):
-            scheduler.future.result(timeout=30)
-        scheduler._reset_executor()
-        scheduler.future = None
+            worker.future.result(timeout=30)
+        worker._reset_executor()
+        worker.future = None
     # A replacement initialized through either reset path still forwards.
-    future = scheduler.executor.submit(_spawned_log_then_die)
+    future = worker.executor.submit(_spawned_log_then_die)
     with pytest.raises(BrokenProcessPool):
         future.result(timeout=30)
-    scheduler.future = None
+    worker.future = None
     finished = threading.Event()
 
     def shutdown():

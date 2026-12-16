@@ -1,5 +1,9 @@
 ## Quick-start
 
+This example uses **Standard Collection**. Leave `OPENHOUND__MANAGED` unset or
+`false` for a self-hosted deployment. Cloud Collection is a SpecterOps-hosted
+private beta for enrolled BloodHound Enterprise customers.
+
    1. Copy `.dlt-example` to `${HOME}/.dlt`. From the repository root, run `cd example-configurations/bloodhound-enterprise` before the Compose commands below so the configured build context can access the root `Dockerfile`.
    2. Fill in your credentials in the toml files.
    3. Place any required key files (github.pem, okta.json) in `${HOME}/.dlt`.
@@ -73,5 +77,5 @@ inherit it. Saved run directories and packages have restrictive permissions, so
  `docker compose up`. If they are missing, Docker will create them as directories,
  which will cause the collector to fail.
 
-Cloud collection beta examples for internal use are in
+Cloud Collection beta examples for SpecterOps operators are in
 [cloud-collection-beta-examples/](cloud-collection-beta-examples/).

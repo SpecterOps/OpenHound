@@ -61,7 +61,7 @@ Each job gets a new run ID, logged with its directory. The workspace contains:
   raw/                 # Collected resource files
   lookup.duckdb        # Original preprocessing database, when applicable
   pipelines/           # Original DLT state and packages
-  graph/               # Managed job staging; removed by normal upload cleanup
+  graph/               # Cloud Collection job staging; removed by normal upload cleanup
   recovery/            # Separate local recovery pipelines, lookup, and graph files
 ```
 
@@ -133,4 +133,3 @@ Saved workspaces are retained without automatic pruning, including successful
 runs. Plan disk capacity and remove runs only after their data is no longer
 needed and no process owns them. This feature does not import data collected
 before saved runs were enabled.
-

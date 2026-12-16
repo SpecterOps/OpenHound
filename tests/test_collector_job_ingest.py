@@ -30,7 +30,7 @@ def test_upload_uses_job_endpoint_and_accepts_empty_202(monkeypatch, encoding):
     client = BloodHoundEnterprise("key", "token-id", "https://bhe.example")
     data = b"collected file"
 
-    client.upload_collector_job_data(JOB_ID, data, "application/json", encoding)
+    client.upload_cloud_collector_job_data(JOB_ID, data, "application/json", encoding)
 
     assert len(calls) == 1
     call = calls[0]
@@ -57,7 +57,7 @@ def test_upload_propagates_endpoint_errors(monkeypatch, status):
     client = BloodHoundEnterprise("key", "token-id")
 
     with pytest.raises(BloodHoundHTTPError) as error:
-        client.upload_collector_job_data(JOB_ID, b"{}", "application/json")
+        client.upload_cloud_collector_job_data(JOB_ID, b"{}", "application/json")
 
     assert error.value.code == status
 
@@ -70,7 +70,7 @@ def test_upload_rejects_legacy_numeric_job_id_before_request(monkeypatch):
     client = BloodHoundEnterprise("key", "token-id")
 
     with pytest.raises(ValueError):
-        client.upload_collector_job_data("123", b"{}", "application/json")
+        client.upload_cloud_collector_job_data("123", b"{}", "application/json")
 
 
 def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
@@ -110,5 +110,5 @@ def test_stream_upload_signs_entire_body_and_rewinds_after_401(monkeypatch):
         "old-id",
         credential_refresh=lambda: BHECredentials("new-key", "new-id"),
     )
-    client.upload_collector_job_data(JOB_ID, stream)
+    client.upload_cloud_collector_job_data(JOB_ID, stream)
     assert calls == ["bhesignature old-id", "bhesignature new-id"]

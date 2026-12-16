@@ -1,7 +1,10 @@
-## Cloud collection beta examples
+## Cloud Collection beta examples
 
-Internal reference for employees configuring managed AWS collection for select
-BloodHound Enterprise (BHE) beta customers.
+This is a SpecterOps operator reference. Cloud Collection is a private beta
+available only to enrolled BloodHound Enterprise (BHE) customers. SpecterOps
+hosts and operates these deployments and enables Cloud Collection with
+`OPENHOUND__MANAGED=true`. For self-hosted deployments, use
+[Standard Collection](../).
 
 Use [job-params.jsonc](job-params.jsonc) as a BHE `params` example specifically for
 the OpenHound AWS extension. Set
