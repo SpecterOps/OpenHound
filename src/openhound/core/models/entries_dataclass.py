@@ -78,9 +78,10 @@ class EdgeProperties:
     composed: bool = field(default=False, kw_only=True)
     traversable: bool | None = field(default=None, kw_only=True)
 
-    def __post_init__(self):
-        """Accept but discard traversable properties. None will be discarded during conversion."""
-        self.traversable = None
+    # The property will be discarded in a future change
+    # def __post_init__(self):
+    #     """Accept but discard traversable properties. None will be discarded during conversion."""
+    #     self.traversable = None
 
 
 @dataclass
