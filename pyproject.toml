@@ -98,6 +98,7 @@ dev = [
     "polars>=1.0.0",
     "altair>=6.1.0",
     "fastapi>=0.136.1",
+    "pyarrow>=16.0.0",
     "zensical>=0.0.40",
     "ruff>=0.15.4",
     "mypy>=1.19.1",
