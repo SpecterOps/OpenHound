@@ -306,9 +306,10 @@ def _(mo):
 
 @app.cell
 def _(dlt_dataset, pl, selected_table):
-    table_df = pl.from_arrow(
-        dlt_dataset.table(selected_table.value).arrow()
-    )   
+    # Without a chunk size dlt fetches the whole table. Read at most the slider's
+    # maximum (100 rows); arrow() returns None when there are no rows.
+    _table = dlt_dataset.table(selected_table.value).arrow(chunk_size=100)
+    table_df = pl.from_arrow(_table) if _table is not None else pl.DataFrame()
     return (table_df,)
 
 
