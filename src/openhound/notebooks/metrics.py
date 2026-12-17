@@ -102,11 +102,15 @@ def _(CollectorManager, collector_options, entry_points, selected_collector):
 
 
 @app.cell
-def _(CollectorPipeline, selected_extension):
-    collector_pipeline = CollectorPipeline.from_pipeline_name(
-        collector=selected_extension,
-        pipeline_name=f"{selected_extension.name}_collect",
-    )
+def _(CollectorPipeline, mo, selected_extension):
+    try:
+        collector_pipeline = CollectorPipeline.from_pipeline_name(
+            collector=selected_extension,
+            pipeline_name=f"{selected_extension.name}_collect",
+        )
+    except ValueError as _exc:
+        # The latest run has no load step (e.g. extraction failed): don't render the previews.
+        mo.stop(True, mo.callout(f"{_exc}. Run a successful collection first.", kind="warn"))
     dlt_pipeline = collector_pipeline.pipeline
     table_to_asset = collector_pipeline.table_to_asset
     return collector_pipeline, dlt_pipeline, table_to_asset
