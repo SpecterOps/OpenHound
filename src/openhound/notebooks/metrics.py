@@ -24,6 +24,7 @@ def _():
     from dlt._workspace.helpers.dashboard.utils.visualization import (
         load_package_status_labels,
     )
+    from sqlglot import exp
 
     from openhound.cli.export import CollectorPipeline
     from openhound.core.app import DEFAULT_LOOKUP_FILE
@@ -39,6 +40,7 @@ def _():
         datetime,
         duckdb,
         entry_points,
+        exp,
         is_dataclass,
         load_package_status_labels,
         mo,
@@ -332,10 +334,11 @@ def _(mo):
 
 
 @app.cell
-def _(dlt_dataset, pl, selected_table):
-    # Without a chunk size dlt fetches the whole table. Read at most the slider's
-    # maximum (100 rows); arrow() returns None when there are no rows.
-    _table = dlt_dataset.table(selected_table.value).arrow(chunk_size=100)
+def _(dlt_dataset, exp, pl, selected_table):
+    # Sample up to the slider's maximum (100 rows) uniformly over the whole table.
+    # DuckDB's reservoir sample runs at the destination, so only 100 rows are held.
+    _name = exp.to_identifier(selected_table.value, quoted=True).sql("duckdb")
+    _table = dlt_dataset.query(f"SELECT * FROM {_name} USING SAMPLE 100 ROWS").arrow()
     table_df = pl.from_arrow(_table) if _table is not None else pl.DataFrame()
     return (table_df,)
 
