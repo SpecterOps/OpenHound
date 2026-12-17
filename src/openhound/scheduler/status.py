@@ -14,6 +14,8 @@ from uuid import uuid4
 
 import uvicorn
 
+from openhound.scheduler.events import SchedulerEvents
+
 logger = logging.getLogger(__name__)
 STATUS_PORT = 8081
 WORKER_PHASES = ("collecting", "preprocessing", "converting")
@@ -36,13 +38,44 @@ class ActiveJob:
 class SchedulerStatus:
     def __init__(self) -> None:
         self.instance_id = str(uuid4())
-        self.draining = False
+        self._drain_request: tuple[str | None] | None = None
+        self.events: SchedulerEvents | None = None
+        self._draining_reported = False
         self._started = False
         self._job: ActiveJob | None = None
         self._lock = Lock()
 
+    @property
+    def draining(self) -> bool:
+        return self._drain_request is not None
+
+    def request_draining(self) -> None:
+        # The signal handler can interrupt the scheduler while it holds _lock.
+        if self._drain_request is None:
+            job = self._job
+            self._drain_request = (job.job_id if job is not None else None,)
+
+    @contextmanager
+    def watch_draining(self) -> Iterator[None]:
+        stopped = Event()
+
+        def watch() -> None:
+            while not self.draining:
+                if stopped.wait(0.05):
+                    return
+            self.report_draining()
+
+        watcher = Thread(target=watch, name="scheduler-draining", daemon=True)
+        watcher.start()
+        try:
+            yield
+        finally:
+            stopped.set()
+            watcher.join()
+            self.report_draining()
+
     def wait_for_shutdown(self, seconds: float) -> bool:
-        # Signal handlers only set a flag, including when they interrupt a wait.
+        # Check for a shutdown request without waiting for the next poll.
         deadline = time.monotonic() + seconds
         while not self.draining:
             remaining = deadline - time.monotonic()
@@ -54,6 +87,18 @@ class SchedulerStatus:
     def start(self) -> None:
         with self._lock:
             self._started = True
+
+    def emit(self, reason: str, **details: Any) -> None:
+        if self.events is not None:
+            self.events.emit(reason, **details)
+
+    def report_draining(self) -> None:
+        with self._lock:
+            if self._drain_request is None or self._draining_reported:
+                return
+            self._draining_reported = True
+            (job_id,) = self._drain_request
+        self.emit("SchedulerDraining", job_id=job_id)
 
     def reserve(self, job_id: str, state: str) -> str | None:
         with self._lock:
@@ -153,17 +198,26 @@ class SchedulerStatus:
         await send({"type": "http.response.body", "body": body})
 
 
-def report_worker_phase(queue: Any, attempt: str, phase: str) -> None:
+def report_worker_phase(
+    queue: Any, attempt: str, phase: str, *, job_id: str | None = None
+) -> None:
     try:
-        queue.put((attempt, phase, datetime.now(UTC)))
+        queue.put((attempt, phase, datetime.now(UTC), job_id))
     except (OSError, EOFError):
         logger.warning("Could not publish worker phase")
 
 
-def receive_worker_phases(queue: Any, status: SchedulerStatus) -> None:
+def receive_worker_phases(
+    queue: Any, status: SchedulerStatus, extension: str | None = None
+) -> None:
     try:
         while (event := queue.get()) is not None:
-            status.worker_phase(*event)
+            attempt, phase, at, job_id = event
+            status.worker_phase(attempt, phase, at)
+            if phase == "collecting" and job_id is not None:
+                status.emit(
+                    "CollectionStarted", job_id=job_id, extension=extension, at=at
+                )
     except (OSError, EOFError):
         logger.warning("Worker phase queue closed unexpectedly")
 

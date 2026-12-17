@@ -60,11 +60,11 @@ class CredentialPreparationError(CloudConfigurationError):
     def __init__(
         self,
         message: str,
-        summary: str = "Credential document is invalid",
+        summary: str | None = None,
         **context: Any,
     ) -> None:
         super().__init__(message)
-        self.summary = summary
+        self.summary = message if summary is None else summary
         self.context = context
 
 
@@ -183,7 +183,8 @@ def _safe_sdk_logging() -> Iterator[None]:
             sdk_logger.disabled = disabled
 
 
-def _log_collection_failure(error: Exception) -> None:
+def _log_collection_failure(error: Exception) -> str:
+    """Log the worker traceback and return the payload-free reason for job history."""
     # SDK exception text can contain temporary credentials that are not covered
     # by the supplied-key redactor. Keep classified diagnostics and stack frames.
     cause: BaseException | None = error
@@ -202,11 +203,12 @@ def _log_collection_failure(error: Exception) -> None:
                 "".join(traceback.format_tb(error.__traceback__)),
                 extra=context,
             )
-            return
+            return message
         cause = (
             getattr(cause, "exception", None) or cause.__cause__ or cause.__context__
         )
     logger.exception("Cloud Collection failed")
+    return "Cloud Collection failed; check worker logs"
 
 
 @contextmanager
@@ -225,9 +227,7 @@ def cloud_collection_configuration(
             except CloudConfigurationError:
                 raise
             except Exception as error:  # noqa: BLE001 - sanitize collector/SDK failures
-                _log_collection_failure(error)
-                raise CloudConfigurationError(
-                    "Cloud Collection failed; check worker logs"
-                ) from None
+                summary = _log_collection_failure(error)
+                raise CloudConfigurationError(summary) from None
     finally:
         providers.providers = previous

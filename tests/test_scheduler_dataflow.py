@@ -22,6 +22,7 @@ def test_conversion_stages_files_only_when_output_path_is_provided(
 
     expected = {
         "input_path": Path("/tmp/openhound/example"),
+        "lookup_file": Path("/tmp/openhound/lookup.duckdb"),
         "method": Method.ingest if output_path is None else Method.write,
         "progress": Progress.log,
     }

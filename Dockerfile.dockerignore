@@ -1,4 +1,9 @@
 # Keep local credentials, collected data, and environments out of runtime images.
+.git
+.github
+.idea
+.vscode
+.agents
 .dlt
 **/.dlt
 .aws
@@ -7,6 +12,9 @@
 **/.env.*
 .venv
 .worktrees
+dist
+build
+**/*.egg-info
 **/__pycache__
 .*_cache
 logs
