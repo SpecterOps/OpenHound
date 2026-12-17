@@ -240,57 +240,37 @@ def _(collector_pipeline, mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ## Resources and estimated nodes
+    ## Estimated nodes
 
-    Resource row counts cover the currently stored dataset. For resources whose asset decorator declares a node, each row contributes one estimated node.
+    Node-producing resources in the currently stored dataset. For resources whose asset decorator declares a node, each stored row contributes one estimated node. Other resources are not listed.
 
-    These are estimates, not conversion results: filtering, validation, and duplicate node IDs can change the final count. Registered assets with no node declaration contribute zero estimated nodes.
+    These are estimates, not conversion results: filtering, validation, and duplicate node IDs can change the final count.
     """)
 
 
 @app.cell
-def _(collector_pipeline, mo, pl, selected_extension):
-    _row_counts = {}
+def _(collector_pipeline, mo, pl):
+    _node_counts = {}
     _count_error = None
     try:
-        _row_counts = dict(
-            collector_pipeline.dataset.row_counts(
-                table_names=collector_pipeline.tables
-            ).fetchall()
-        ) if collector_pipeline.tables else {}
+        _node_counts = collector_pipeline.node_counts()
     except Exception as _exc:  # noqa: BLE001 - keep the dashboard usable if the destination is unavailable
         _count_error = str(_exc)
 
-    _rows = []
-    for _table in collector_pipeline.tables:
-        _asset = collector_pipeline.table_to_asset.get(_table)
-        _mapped = _asset in selected_extension.asset_nodes
-        _node = collector_pipeline.node_tables.get(_table)
-        _count = _row_counts.get(_table)
-        _rows.append({
-            "Resource": _table,
-            "Node declared": ("Yes" if _node is not None else "No") if _mapped else "Unmapped",
-            "Node kind": _node.kind if _node is not None else None,
-            "Resource rows": _count,
-            "Estimated nodes": (_count if _node is not None else 0) if _mapped else None,
-        })
-
-    resource_node_metrics = pl.DataFrame(_rows, schema={
-        "Resource": pl.String,
-        "Node declared": pl.String,
-        "Node kind": pl.String,
-        "Resource rows": pl.Int64,
-        "Estimated nodes": pl.Int64,
-    })
-    _partial = any(_row["Estimated nodes"] is None for _row in _rows)
-    _estimated = sum(_row["Estimated nodes"] or 0 for _row in _rows)
+    resource_node_metrics = pl.DataFrame(
+        [
+            {"Resource": _table, "Node kind": _node.kind, "Estimated nodes": _node_counts.get(_table)}
+            for _table, _node in collector_pipeline.node_tables.items()
+        ],
+        schema={"Resource": pl.String, "Node kind": pl.String, "Estimated nodes": pl.Int64},
+    )
     mo.vstack([
         mo.hstack([
-            mo.stat(value=sum(_row["Node declared"] == "Yes" for _row in _rows), label="Node-producing resources"),
-            mo.stat(value=f"{_estimated:,}", label="Partial estimate" if _partial else "Estimated nodes"),
+            mo.stat(value=len(collector_pipeline.node_tables), label="Node-producing resources"),
+            mo.stat(value=f"{sum(_node_counts.values()):,}", label="Estimated nodes"),
         ]),
         mo.ui.table(resource_node_metrics, selection=None),
-        mo.callout(f"Resource row counts unavailable: {_count_error}", kind="warn") if _count_error else mo.md(""),
+        mo.callout(f"Node counts unavailable: {_count_error}", kind="warn") if _count_error else mo.md(""),
     ])
 
 
