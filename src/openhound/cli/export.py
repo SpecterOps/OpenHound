@@ -12,6 +12,7 @@ import typer
 from dlt.common.destination.exceptions import DestinationUndefinedEntity
 from dlt.common.schema import Schema
 from dlt.destinations import filesystem
+from dlt.pipeline.exceptions import CannotRestorePipelineException
 from dlt.pipeline.pipeline import Pipeline
 
 from openhound.core.manager import CollectorManager
@@ -19,8 +20,6 @@ from openhound.core.manager import CollectorManager
 if TYPE_CHECKING:
     from openhound.core.app import OpenHound
     from openhound.core.asset import BaseAsset, NodeDef
-
-DEFAULT_PIPELINE_PATH = Path("~/.dlt/pipelines").expanduser()
 
 export = typer.Typer(help="Export reports from existing collections")
 node_counts = typer.Typer(help="Export estimated node counts")
@@ -51,7 +50,8 @@ class CollectorPipeline:
     def from_pipeline_name(
         cls, collector: "OpenHound", pipeline_name: str
     ) -> "CollectorPipeline":
-        pipeline = dlt.attach(pipeline_name, str(DEFAULT_PIPELINE_PATH))
+        # Resolve pipelines_dir like collection does (dlt config, DLT_DATA_DIR, defaults).
+        pipeline = dlt.attach(pipeline_name)
         dlt_schema = pipeline.schemas[collector.name]
 
         trace = pipeline.last_trace
@@ -154,6 +154,15 @@ def _register_collector(collector: "OpenHound") -> None:
             collector_pipeline = CollectorPipeline.from_pipeline_name(
                 collector=collector, pipeline_name=pipeline
             )
+        except CannotRestorePipelineException:
+            # No local pipeline state: the collector was never run here.
+            typer.echo(
+                f"Error: No collection found for '{collector.name}' (pipeline "
+                f"'{pipeline}'). Run the collector first. No export was written.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
+
         except ValueError as error:
             typer.echo(
                 f"Error: {error}. The latest run of '{pipeline}' did not reach the "
