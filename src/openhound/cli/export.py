@@ -130,10 +130,24 @@ def _register_collector(collector: "OpenHound") -> None:
 
         # We'll have to load the extension to discover the resources properly
         extension = next(
-            entry
-            for entry in entry_points(group="openhound.sources")
-            if entry.load() is collector
+            (
+                entry
+                for entry in entry_points(group="openhound.sources")
+                if entry.load() is collector
+            ),
+            None,
         )
+        if extension is None:
+            # A collector loaded from the filesystem (deprecated) instead of
+            # an installed extension.
+            typer.echo(
+                f"Error: Collector '{collector.name}' is not registered through an "
+                "'openhound.sources' entry point. Node count export requires an "
+                "installed extension. No export was written.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
         CollectorManager._load_extension_source(extension)
 
         try:
