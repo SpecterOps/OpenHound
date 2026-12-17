@@ -136,9 +136,19 @@ def _register_collector(collector: "OpenHound") -> None:
         )
         CollectorManager._load_extension_source(extension)
 
-        collector_pipeline = CollectorPipeline.from_pipeline_name(
-            collector=collector, pipeline_name=pipeline
-        )
+        try:
+            collector_pipeline = CollectorPipeline.from_pipeline_name(
+                collector=collector, pipeline_name=pipeline
+            )
+        except ValueError as error:
+            typer.echo(
+                f"Error: {error}. The latest run of '{pipeline}' did not reach the "
+                "load step (for example, extraction failed), so the collected data "
+                "cannot be located. Run a successful collection and try again. "
+                "No export was written.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
 
         try:
             counts = (
