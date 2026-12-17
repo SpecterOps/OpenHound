@@ -21,12 +21,26 @@ def test_notebook_pipeline_faker(monkeypatch, tmp_path):
         progress=Progress.log,
     )
 
+    # Limit discovery to the sample collector so other installed (never collected) extensions are ignored.
+    from openhound.core.manager import CollectorManager
+
+    discover = CollectorManager.from_entrypoint
+
+    def discover_sample(cls, *args, **kwargs):
+        manager = discover(*args, **kwargs)
+        manager.collectors = [c for c in manager.collectors if c.name == "sample"]
+        return manager
+
+    monkeypatch.setattr(
+        CollectorManager, "from_entrypoint", classmethod(discover_sample)
+    )
+
     from openhound.notebooks.metrics import app
 
     _outputs, defs = app.run()
 
-    assert defs["selected_pipeline"].value == "sample_collect"
-    assert defs["matched_extension_name"] == "sample"
+    assert defs["selected_collector"].value == "sample"
+    assert defs["selected_extension"].name == "sample"
     assert defs["selected_table"].value == "sample_environment"
     assert defs["sample_df"].height > 0
     assert defs["as_node_df"].height > 0
