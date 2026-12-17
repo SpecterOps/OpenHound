@@ -80,6 +80,7 @@ class OpenHound:
         self.collector: Callable | None = None
         self.converter: Callable | None = None
         self.preprocessor: Callable | None = None
+        self.lookup_factory: Callable | None = None
 
         # Store DLT resources/transformers for this source to be used when building the DLT pipeline
         self.dlt_source: DltSource | None = None
@@ -88,6 +89,7 @@ class OpenHound:
 
         # Store the graph definitions for this source
         self.assets: list[BaseAsset] = []
+        self.asset_nodes: dict[type[BaseAsset], NodeDef | None] = {}
         self.nodes: list[NodeDef] = []
         self.edges: list[EdgeDef] = []
 
@@ -184,6 +186,8 @@ class OpenHound:
             help (str, optional): Typer CLI help text.
             progress (Literal["tqdm", "log", "alive_progress"], optional): Progress backend. Log is preferred for producteion use and alive_progress for interactive use.
         """
+
+        self.lookup_factory = lookup
 
         def decorator(func: Callable):
             def run_convert(
@@ -396,8 +400,9 @@ class OpenHound:
             description (str, optional): Description of the resource
         """
 
-        def decorator(func: BaseAsset):
+        def decorator(func):
             self.assets.append(func)
+            self.asset_nodes[func] = node
             if node:
                 self.nodes.append(node)
 
