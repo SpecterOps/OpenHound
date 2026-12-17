@@ -392,7 +392,8 @@ def _(
     table_to_asset,
 ):
     mo.stop(
-        selected_table.value not in table_to_asset,
+        # Unmapped tables are present with a None value, so check the value, not the key.
+        table_to_asset.get(selected_table.value) is None,
         f"Selected table '{selected_table.value}' is not mapped to an OpenHound asset",
     )
 
