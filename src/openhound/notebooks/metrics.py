@@ -103,14 +103,41 @@ def _(CollectorManager, collector_options, entry_points, selected_collector):
 
 @app.cell
 def _(CollectorPipeline, mo, selected_extension):
+    from dlt.pipeline.exceptions import CannotRestorePipelineException
+
     try:
         collector_pipeline = CollectorPipeline.from_pipeline_name(
             collector=selected_extension,
             pipeline_name=f"{selected_extension.name}_collect",
         )
+    except CannotRestorePipelineException:
+        # No local pipeline: this collector has never been run here.
+        mo.stop(
+            True,
+            mo.callout(
+                f"No collection found for '{selected_extension.name}'. Run the collector first.",
+                kind="warn",
+            ),
+        )
     except ValueError as _exc:
         # The latest run has no load step (e.g. extraction failed): don't render the previews.
         mo.stop(True, mo.callout(f"{_exc}. Run a successful collection first.", kind="warn"))
+
+    # The pipeline state can outlive the collected files (e.g. the output was deleted).
+    with collector_pipeline.dataset.destination_client as _client:
+        _missing = [
+            _table
+            for _table, _columns in _client.get_storage_tables(collector_pipeline.tables)
+            if not _columns
+        ]
+    mo.stop(
+        bool(_missing),
+        mo.callout(
+            f"Collected data for '{selected_extension.name}' was not found "
+            f"(missing: {', '.join(_missing)}). Run the collector again.",
+            kind="warn",
+        ),
+    )
     dlt_pipeline = collector_pipeline.pipeline
     table_to_asset = collector_pipeline.table_to_asset
     return collector_pipeline, dlt_pipeline, table_to_asset
