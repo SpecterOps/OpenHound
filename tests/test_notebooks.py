@@ -31,3 +31,31 @@ def test_notebook_pipeline_faker(monkeypatch, tmp_path):
     assert defs["sample_df"].height > 0
     assert defs["as_node_df"].height > 0
     assert "prop_displayname" in defs["as_node_df"].columns
+
+
+@pytest.mark.parametrize(
+    ("host", "warns"),
+    [("127.0.0.1", False), ("::1", False), ("0.0.0.0", True), ("10.0.0.5", True)],
+)
+def test_notebook_start_warns_on_non_loopback_host(monkeypatch, host, warns):
+    """Warn that the access token is sent unencrypted when binding beyond loopback."""
+    pytest.importorskip("starlette")
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from typer.testing import CliRunner
+
+    from openhound.cli.notebooks import notebooks_app
+
+    uvicorn = SimpleNamespace(run=MagicMock())
+    monkeypatch.setitem(sys.modules, "uvicorn", uvicorn)
+    monkeypatch.setitem(
+        sys.modules, "marimo", SimpleNamespace(create_asgi_app=MagicMock())
+    )
+
+    result = CliRunner().invoke(notebooks_app, ["metrics", "--host", host])
+
+    assert result.exit_code == 0, result.output
+    uvicorn.run.assert_called_once()
+    assert ("sent unencrypted" in result.output) is warns

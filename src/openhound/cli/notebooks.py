@@ -46,7 +46,14 @@ def start(
     ] = NotebookOptions.METRICS,
     host: Annotated[
         str,
-        typer.Option("--host", "-h", help="Host for the Marimo server"),
+        typer.Option(
+            "--host",
+            "-h",
+            help=(
+                "Host for the Marimo server. The server uses plain HTTP, so a "
+                "non-loopback host sends the access token unencrypted"
+            ),
+        ),
     ] = "127.0.0.1",
     port: Annotated[
         int,
@@ -55,7 +62,12 @@ def start(
         ),
     ] = 2718,
 ):
-    """Start one of the bundled OpenHound Marimo notebooks."""
+    """Start one of the bundled OpenHound Marimo notebooks.
+
+    The server listens on 127.0.0.1 by default. It serves plain HTTP without TLS,
+    so remote access through a non-loopback --host sends the access token in the
+    notebook URL unencrypted, where anyone on the network path can read and reuse it.
+    """
     from rich.console import Console
 
     try:
@@ -110,5 +122,12 @@ def start(
 
     cast(Starlette, server).router.lifespan_context = notebook_lifespan
 
+    if not notebook_config.host.ip.is_loopback:
+        Console(stderr=True).print(
+            f"[yellow]Warning:[/yellow] The notebook server is listening on "
+            f"{notebook_config.host.ip} over plain HTTP. The access token in the "
+            "notebook URL is sent unencrypted and can be captured by anyone on "
+            "the network path."
+        )
     typer.echo(f"Open notebook: {notebook_config.marimo_url}")
     uvicorn.run(server, host=str(notebook_config.host.ip), port=notebook_config.port)
