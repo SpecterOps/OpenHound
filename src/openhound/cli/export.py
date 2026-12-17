@@ -110,6 +110,15 @@ class CollectorPipeline:
             node_tables=node_tables,
         )
 
+    def node_counts(self) -> dict[str, int]:
+        """Estimated node count per node-producing table: one node per stored row."""
+        if not self.node_tables:
+            return {}
+
+        return dict(
+            self.dataset.row_counts(table_names=list(self.node_tables)).fetchall()
+        )
+
 
 def _register_collector(collector: "OpenHound") -> None:
     @node_counts.command(
@@ -174,15 +183,7 @@ def _register_collector(collector: "OpenHound") -> None:
             raise typer.Exit(code=1) from None
 
         try:
-            counts = (
-                dict(
-                    collector_pipeline.dataset.row_counts(
-                        table_names=list(collector_pipeline.node_tables)
-                    ).fetchall()
-                )
-                if collector_pipeline.node_tables
-                else {}
-            )
+            counts = collector_pipeline.node_counts()
         except DestinationUndefinedEntity as error:
             typer.echo(
                 f"Warning: No data was found for table '{error}'. No export was written.",
