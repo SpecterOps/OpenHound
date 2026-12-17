@@ -10,20 +10,29 @@ from typer.testing import CliRunner
 
 from openhound.core.progress import Progress
 
+# A small, distinctive collection, so the export can only match this test's own run
+# (not, for example, a sample collection under the user's real ~/.dlt).
+EXPECTED_COUNTS = {
+    "sample_environment": 1,
+    "user": 3,
+    "computer": 3,
+    "installed_software": 6,
+}
+
 
 @pytest.fixture
 def export_sample_node_counts(monkeypatch, tmp_path):
     """Run the sample collector and return a function that exports its node counts."""
     sample_main = pytest.importorskip("openhound_sample.main")
 
-    from openhound.cli import export
     from openhound.main import app
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        export, "DEFAULT_PIPELINE_PATH", tmp_path / ".dlt" / "pipelines"
-    )
+    # A non-default dlt data dir: the export must find pipelines where collection put them.
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt-data"))
+    monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__NODE_COUNT", "3")
+    monkeypatch.setenv("SOURCES__SOURCE__SAMPLE__SOFTWARE_PER_COMPUTER", "2")
 
     sample_main.app.collector(
         output_path=tmp_path / "output",
@@ -56,10 +65,10 @@ def test_export_node_counts_sample_json(export_sample_node_counts):
     output_file = export_sample_node_counts("json")
     rows = json.loads(output_file.read_text())
 
-    assert rows
     assert {row["collector"] for row in rows} == {"sample"}
-    assert all(row["estimate_node_count"] > 0 for row in rows)
-    assert "sample_environment" in {row["table_name"] for row in rows}
+    assert {
+        row["table_name"]: row["estimate_node_count"] for row in rows
+    } == EXPECTED_COUNTS
 
 
 def test_export_node_counts_sample_csv(export_sample_node_counts):
@@ -76,7 +85,7 @@ def test_export_node_counts_sample_csv(export_sample_node_counts):
         "node_name",
         "estimate_node_count",
     ]
-    assert rows
     assert {row["collector"] for row in rows} == {"sample"}
-    assert all(int(row["estimate_node_count"]) > 0 for row in rows)
-    assert "sample_environment" in {row["table_name"] for row in rows}
+    assert {
+        row["table_name"]: int(row["estimate_node_count"]) for row in rows
+    } == EXPECTED_COUNTS
