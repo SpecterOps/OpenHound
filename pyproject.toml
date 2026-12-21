@@ -6,14 +6,14 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "alive-progress>=3.3.0",
-    "dlt==1.26.0",
+    "dlt==1.33.0",
     "meteorjson[orjson]>=3.13.0,<4",
     "duckdb==1.5.2",
     "griffe>=1.15.0",
     "griffe-fieldz>=0.5.0",
     "mkdocstrings[python]>=1.0.0",
     "psutil>=7.2.1",
-    "pydantic==2.13.3",
+    "pydantic==2.14.3",
     "tqdm>=4.67.1",
     "typer>=0.25.1",
     "cookiecutter>=2.6.0",
@@ -48,6 +48,12 @@ okta = [
 ]
 aws = [
     "openhound-aws==0.5.4",
+]
+notebooks = [
+    "altair>=6.1.0",
+    "marimo>=0.26.1",
+    "polars>=1.0.0",
+    "pyarrow>=16.0.0",
 ]
 
 [project.scripts]
@@ -88,9 +94,11 @@ dev = [
     "pre-commit>=4.5.1",
     "virtualenv>=21.15.1",
     "pytest>=9.0.1",
-    "marimo>=0.23.5",
+    "marimo>=0.26.1",
+    "polars>=1.0.0",
     "altair>=6.1.0",
     "fastapi>=0.136.1",
+    "pyarrow>=16.0.0",
     "zensical>=0.0.40",
     "ruff>=0.15.4",
     "mypy>=1.19.1",
